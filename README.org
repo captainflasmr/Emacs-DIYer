@@ -23,6 +23,10 @@ Used in concert with https://github.com/captainflasmr/Emacs-vanilla
 
 * Whats New
 
+** <2026-12-01>
+
+Buried the =light-blue= obsolete-theme warning: an advice on =display-warning= keeps it in =*Warnings*= but no longer pops that buffer up when =load-theme= runs, so =my/consult-theme= previews (and =my/random-theme=) stay undisturbed.  The advice matches only the obsolete-theme message, so other initialization warnings still display.
+
 ** <2026-11-19>
 
 Moved =my/toggle-autosuggest= from =C-c x= to =C-c S=, freeing =C-c x=.  The inline-suggestion toggle still works the same way; =C-c X= remains the DOCX export.
@@ -1072,6 +1076,31 @@ The function adjusts:
         (my/window-dividers--hide t)))
     (advice-add 'load-theme :after
                 #'selected-window-accent-sync-tab-bar-to-theme--after)))
+#+end_src
+
+** DONE bury obsolete-theme warnings
+
+Emacs 29.1 marked the bundled =light-blue= theme obsolete, but it still loads fine.  The only downside is that =load-theme= pops up the =*Warnings*= buffer with "The =light-blue= theme is obsolete since Emacs 29.1" every time the theme is (re)loaded -- which is especially disruptive while =my/consult-theme= previews candidates.
+
+Rather than suppress all initialization warnings, advise =display-warning= to recognise just this message.  It is still logged to =*Warnings*= (open it with =C-x b *Warnings*=), but the buffer is no longer displayed.  The match is generic, so any future theme marked obsolete gets the same treatment.
+
+#+begin_src elisp
+(require 'warnings)
+
+(defun my/bury-obsolete-theme-warning (orig type message &rest args)
+  "Call ORIG, logging but not displaying obsolete-theme warnings.
+TYPE, MESSAGE and ARGS are as for `display-warning'.  Bundled themes
+marked obsolete since Emacs 29.1 (e.g. `light-blue') still load, so
+keep the warning in *Warnings* but do not pop it up over a theme
+preview."
+  (if (and (eq type 'initialization)
+           (string-match-p "\\`The `[^']+' theme is obsolete" message))
+      (let ((warning-suppress-types
+             (cons '(initialization) warning-suppress-types)))
+        (apply orig type message args))
+    (apply orig type message args)))
+
+(advice-add 'display-warning :around #'my/bury-obsolete-theme-warning)
 #+end_src
 
 ** DONE consult-theme

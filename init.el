@@ -697,6 +697,23 @@ The function adjusts:
     (advice-add 'load-theme :after
                 #'selected-window-accent-sync-tab-bar-to-theme--after)))
 
+(require 'warnings)
+
+(defun my/bury-obsolete-theme-warning (orig type message &rest args)
+  "Call ORIG, logging but not displaying obsolete-theme warnings.
+TYPE, MESSAGE and ARGS are as for `display-warning'.  Bundled themes
+marked obsolete since Emacs 29.1 (e.g. `light-blue') still load, so
+keep the warning in *Warnings* but do not pop it up over a theme
+preview."
+  (if (and (eq type 'initialization)
+           (string-match-p "\\`The `[^']+' theme is obsolete" message))
+      (let ((warning-suppress-types
+             (cons '(initialization) warning-suppress-types)))
+        (apply orig type message args))
+    (apply orig type message args)))
+
+(advice-add 'display-warning :around #'my/bury-obsolete-theme-warning)
+
 (defun my/consult-theme (theme)
   "Load THEME with live preview during candidate navigation.
 A DIY replacement for `consult-theme'.  When called interactively,
