@@ -254,20 +254,91 @@ packages like `selected-window-accent-mode' that also set margins."
     (remove-hook 'window-state-change-hook
                  #'my/center-buffer--adjust-margins :local)))
 
+(defcustom my/locate-command "locate"
+  "Program used by `my/find-file-locate' to search the file index.
+Set this to \"plocate\" if that is installed without a `locate'
+compatibility symlink."
+  :type 'string
+  :group 'convenience)
+
+(defcustom my/locate-arguments '("-0" "-i" "-b")
+  "Arguments passed to `my/locate-command' by `my/find-file-locate'.
+The defaults match basenames case-insensitively and separate the
+results with NUL characters.  \"-b\" and \"--basename\" are removed
+automatically when matching the whole path; add \"-r\" to treat the
+prompt as a regular expression."
+  :type '(repeat string)
+  :group 'convenience)
+
+(defvar my/locate-history nil
+  "Minibuffer history for `my/find-file-locate'.")
+
+(defun my/find-file--locate-candidates (pattern arguments)
+  "Return files matching PATTERN using the locate ARGUMENTS."
+  (let ((program (or (executable-find my/locate-command)
+                     (executable-find "locate")
+                     (executable-find "plocate"))))
+    (unless program
+      (user-error "No locate executable found (tried %s, locate, plocate)"
+                  my/locate-command))
+    (with-temp-buffer
+      (apply #'process-file program nil (list (current-buffer) nil) nil
+             (append arguments (list "--" pattern)))
+      (let ((output (buffer-string)))
+        (split-string output
+                      (if (string-match-p "\0" output) "\0" "\n")
+                      t)))))
+
+(defun my/find-file-locate (pattern &optional whole-path)
+  "Find a file anywhere on the system using the locate database.
+PATTERN is matched against basenames; with WHOLE-PATH non-nil, or a
+slash in PATTERN, match the whole path.  Interactively, prompt for
+PATTERN and use a prefix argument for WHOLE-PATH.  The database is
+only as current as the last `updatedb' run."
+  (interactive
+   (list (read-string "Locate: "
+                      (or (thing-at-point 'filename t)
+                          (thing-at-point 'symbol t))
+                      'my/locate-history)
+         current-prefix-arg))
+  (setq pattern (string-trim pattern))
+  (when (string-empty-p pattern)
+    (user-error "No locate pattern given"))
+  (let* ((arguments (if (or whole-path (string-match-p "/" pattern))
+                        (seq-remove (lambda (arg)
+                                      (member arg '("-b" "--basename")))
+                                    my/locate-arguments)
+                      my/locate-arguments))
+         (files (my/find-file--locate-candidates pattern arguments)))
+    (unless files
+      (user-error "No files matching `%s' (is the locate database current?)"
+                  pattern))
+    (find-file (completing-read
+                (format "Locate `%s' (%d): " pattern (length files))
+                files nil t))))
+
 (defun my/find-file (&optional arg)
-  "Find file from current directory using rg, find, or fd.
-Without C-u: use rg if available, otherwise fall back to find-name-dired.
-With C-u: show the full completing-read list of all available backends."
+  "Find a file from the current directory or the locate database.
+Without a prefix argument, use ripgrep (or `find'/`fd' when ripgrep
+is unavailable) to list files under `default-directory'.
+With a prefix argument, choose from all available backends, including
+a system-wide `locate' search.  `my/find-file-locate' runs that search
+directly."
   (interactive "P")
-  (let* ((find-options (delq nil
-                             (list (when (executable-find "rg")
-                                     '("rg --follow --files --null" . :string))
-                                   (when (executable-find "find")
-                                     '("find -type f -printf \"$PWD/%p\\0\"" . :string))
-                                   (when (executable-find "fd")
-                                     '("fd --absolute-path --type f -0" . :string))
-                                   (when (fboundp 'find-name-dired)
-                                     '("find-name-dired" . :command)))))
+  (let* ((find-options
+          (delq nil
+                (list (when (executable-find "rg")
+                        '("rg --follow --files --null" . :string))
+                      (when (executable-find "find")
+                        '("find -type f -printf \"$PWD/%p\\0\"" . :string))
+                      (when (executable-find "fd")
+                        '("fd --absolute-path --type f -0" . :string))
+                      (when (or (executable-find my/locate-command)
+                                (executable-find "locate")
+                                (executable-find "plocate"))
+                        '("locate (whole system)" . :locate))
+                      (when (fboundp 'find-name-dired)
+                        '("find-name-dired" . :command)))))
          (selection
           (if arg
               (completing-read "Select: " find-options)
@@ -279,6 +350,8 @@ With C-u: show the full completing-read list of all available backends."
     (pcase (alist-get selection find-options nil nil #'string=)
       (:command
        (call-interactively (intern selection)))
+      (:locate
+       (call-interactively #'my/find-file-locate))
       (:string
        (setq file-list (split-string (shell-command-to-string selection) "\0" t))
        (setq file (completing-read
