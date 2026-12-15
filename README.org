@@ -23,6 +23,17 @@ Used in concert with https://github.com/captainflasmr/Emacs-vanilla
 
 * Whats New
 
+** <2026-12-15>
+
+Added an mpv music player interface on =C-c x= (=my/mpv-menu=), with a
+transient menu and a live =*mpv*= control panel (=my/mpv-panel=).
+Internet stations come from =my/mpv-stations= (curated Christmas and
+general stations) or an on-demand Radio Browser search; the NAS library
+at =my/mpv-library-dir= can be browsed by album, track, directory, or a
+shuffled Christmas collection.  Playback is driven over mpv's JSON IPC
+socket so pause, next/previous, stop, volume, mute, seeking and status
+all work without leaving Emacs.
+
 ** <2026-12-07>
 
 =my/find-file= now has a system-wide =locate= backend: =C-u C-c f=
@@ -4727,4 +4738,904 @@ intermediate ODT is left next to the DOCX."
     (org-odt-export-to-odt nil (and arg t))))
 
 (global-set-key (kbd "C-c X") #'my/org-export-docx)
+#+end_src
+
+** DONE mpv-player
+
+An Emacs interface to =mpv= for internet radio and the NAS music library.
+mpv runs as a persistent idle process owned by Emacs and is controlled over
+its JSON IPC Unix socket, so no extra Emacs packages are needed beyond
+built-in =transient=, =json= and =url=.
+
+=C-c x= opens =my/mpv-menu=, a transient with playback controls, curated
+stations, Radio Browser search, and NAS collection commands.  =w= in the
+menu opens the live =*mpv*= control panel, which refreshes once a second
+while visible.  Stations are editable through =my/mpv-stations= (each entry
+is name, URL and category); =R= in the menu or panel searches
+radio-browser.info on demand.  The NAS collection defaults to
+=~/nas/Music/MyMusicLibrary= (=my/mpv-library-dir=); albums are the direct
+subdirectories containing audio files, and =C-u= before an album or
+directory command shuffles playback.  =c= plays every Christmas-titled track
+from the library shuffled, and =L= rescans the library cache.  Status is
+also available from =my/mpv-status= (=s= in the menu).
+
+#+begin_src elisp
+;;
+;; -> mpv-player
+;;
+(require 'cl-lib)
+(require 'json)
+(require 'subr-x)
+(require 'url)
+(require 'url-util)
+
+(defcustom my/mpv-program "mpv"
+  "Path to the mpv executable."
+  :type 'string
+  :group 'convenience)
+
+(defcustom my/mpv-socket-file
+  (expand-file-name (format "emacs-mpv-%s.sock" (user-login-name))
+                    (or (getenv "XDG_RUNTIME_DIR") temporary-file-directory))
+  "Unix socket used to control the Emacs mpv instance."
+  :type 'file
+  :group 'convenience)
+
+(defcustom my/mpv-extra-arguments nil
+  "Extra command-line arguments passed when starting mpv."
+  :type '(repeat string)
+  :group 'convenience)
+
+(defcustom my/mpv-library-dir (expand-file-name "~/nas/Music/MyMusicLibrary")
+  "Root directory of the local music library."
+  :type 'directory
+  :group 'convenience)
+
+(defcustom my/mpv-audio-extensions
+  '("mp3" "flac" "ogg" "oga" "opus" "m4a" "aac" "wav" "wma")
+  "Audio file extensions recognised in the music library."
+  :type '(repeat string)
+  :group 'convenience)
+
+(defcustom my/mpv-volume-step 5
+  "Percentage step used by `my/mpv-volume-up' and `my/mpv-volume-down'."
+  :type 'integer
+  :group 'convenience)
+
+(defcustom my/mpv-stations
+  '(("SomaFM Christmas Lounge" "https://ice1.somafm.com/christmas-128-mp3" "Christmas")
+    ("SomaFM Xmas in Frisko" "https://ice1.somafm.com/xmasinfrisko-128-mp3" "Christmas")
+    ("SomaFM Department Store Christmas"
+     "https://ice2.somafm.com/deptstore-128-aac" "Christmas")
+    ("Classical Christmas FM" "https://christmasfm.cdnstream1.com/2550_128.mp3" "Christmas")
+    ("Christmas Vinyl HD" "https://icecast.walmradio.com:8443/christmas" "Christmas")
+    ("181.FM Christmas Classics"
+     "https://listen.181fm.com/181-xtraditional_128k.mp3" "Christmas")
+    ("181.FM Christmas Rock" "https://listen.181fm.com/181-xrock_128k.mp3" "Christmas")
+    ("181.FM Christmas Standards"
+     "https://listen.181fm.com/181-xstandards_128k.mp3" "Christmas")
+    ("181.FM Christmas Smooth Jazz"
+     "http://listen.181fm.com/181-xsmooth_128k.mp3" "Christmas")
+    ("181.FM Christmas Oldies"
+     "https://listen.181fm.com/181-xoldies_128k.mp3" "Christmas")
+    ("181.FM Christmas Kids" "https://listen.181fm.com/181-xkids_128k.mp3" "Christmas")
+    ("Smooth Christmas" "https://media-ice.musicradio.com/SmoothXmasMP3" "Christmas")
+    ("Christmas FM Non-stop" "https://xmas-node1.zip.wf/live.aac" "Christmas")
+    ("SomaFM Groove Salad" "https://ice1.somafm.com/groovesalad-128-mp3" "Radio")
+    ("SomaFM Lush" "https://ice1.somafm.com/lush-128-mp3" "Radio")
+    ("Radio Paradise Main Mix" "https://stream.radioparadise.com/aac-128" "Radio")
+    ("Classic FM" "https://media-ice.musicradio.com/ClassicFMMP3" "Radio"))
+  "Internet radio stations offered by `my/mpv-play-station'.
+Each entry is a list of NAME, STREAM-URL and CATEGORY."
+  :type '(repeat (list (string :tag "Name")
+                       (string :tag "URL")
+                       (string :tag "Category")))
+  :group 'convenience)
+
+(defvar my/mpv--process nil
+  "The mpv process started by Emacs, or nil.")
+
+(defvar my/mpv--last-label nil
+  "Human-readable label for the last item loaded into mpv.")
+
+(defvar my/mpv--last-url nil
+  "Most recent stream URL played from Emacs.")
+
+(defvar my/mpv--last-search nil
+  "Most recent Radio Browser search string.")
+
+(defvar my/mpv--library-cache nil
+  "Cached scan of `my/mpv-library-dir' as (DIR . TRACKS).")
+
+(defvar my/mpv-panel-buffer-name "*mpv*"
+  "Buffer name of the mpv control panel.")
+
+(defvar-local my/mpv--panel-timer nil
+  "Refresh timer for the mpv control panel.")
+
+(defvar my/mpv--ipc-busy nil
+  "Non-nil while Emacs is waiting for an mpv IPC reply.")
+
+;;
+;; -> mpv-player: IPC and process management
+;;
+(defun my/mpv--running-p ()
+  "Return non-nil when the Emacs-owned mpv process is running."
+  (and (process-live-p my/mpv--process)
+       (file-exists-p my/mpv-socket-file)))
+
+(defun my/mpv--sentinel (proc _event)
+  "Clean up after the mpv process PROC exits."
+  (unless (process-live-p proc)
+    (when (eq proc my/mpv--process)
+      (setq my/mpv--process nil)
+      (when (file-exists-p my/mpv-socket-file)
+        (ignore-errors (delete-file my/mpv-socket-file))))))
+
+(defun my/mpv--send-raw (line &optional timeout)
+  "Send LINE over the mpv IPC socket and return the parsed JSON response.
+Wait at most TIMEOUT seconds for a reply."
+  (let* ((timeout (or timeout 2.0))
+         (out "")
+         (my/mpv--ipc-busy t)
+         (proc (make-network-process
+                :name "my-mpv-ipc"
+                :family 'local
+                :service my/mpv-socket-file
+                :coding 'utf-8
+                :noquery t
+                :filter (lambda (_proc chunk)
+                          (setq out (concat out chunk))))))
+    (unwind-protect
+        (progn
+          (process-send-string proc (concat line "\n"))
+          (let ((deadline (+ (float-time) timeout))
+                response)
+            (while (and (not response) (< (float-time) deadline))
+              (while (and (not response) (string-search "\n" out))
+                (let* ((eol (string-search "\n" out))
+                       (text (string-trim (substring out 0 eol))))
+                  (setq out (substring out (1+ eol)))
+                  (unless (string-empty-p text)
+                    (let ((message (json-parse-string
+                                    text
+                                    :object-type 'hash-table
+                                    :array-type 'list
+                                    :false-object nil
+                                    :null-object nil)))
+                      ;; mpv can deliver asynchronous event lines before the
+                      ;; command response; only responses carry "error".
+                      (when (gethash "error" message)
+                        (setq response message))))))
+              (when (and (not response) (< (float-time) deadline))
+                (accept-process-output proc 0.02)))
+            (unless response
+              (error "mpv IPC timed out"))
+            response))
+      (ignore-errors (delete-process proc)))))
+
+(defun my/mpv--bool (value)
+  "Return VALUE encoded as a JSON boolean."
+  (if value t :json-false))
+
+(defun my/mpv--request (command &rest args)
+  "Send COMMAND with ARGS over the mpv IPC socket and return the response."
+  (unless (file-exists-p my/mpv-socket-file)
+    (error "mpv IPC socket is not available"))
+  (my/mpv--send-raw
+   (json-encode (list (cons 'command (vconcat (cons command args)))
+                      (cons 'request_id 1)))
+   2.0))
+
+(defun my/mpv--command (command &rest args)
+  "Send COMMAND with ARGS to mpv and signal an error unless it succeeds."
+  (let* ((response (apply #'my/mpv--request command args))
+         (status (gethash "error" response)))
+    (unless (equal status "success")
+      (user-error "mpv %s failed: %s" command status))
+    (gethash "data" response)))
+
+(defun my/mpv--get (property)
+  "Return the current value of mpv PROPERTY, or nil if unavailable."
+  (when (my/mpv--running-p)
+    (condition-case nil
+        (let* ((response (my/mpv--request "get_property" property))
+               (status (gethash "error" response)))
+          (when (equal status "success")
+            (gethash "data" response)))
+      (error nil))))
+
+(defun my/mpv--wait-for-socket (&optional timeout)
+  "Wait up to TIMEOUT seconds for the mpv IPC socket to accept commands."
+  (let ((deadline (+ (float-time) (or timeout 3.0)))
+        (ready nil))
+    (while (and (not ready) (< (float-time) deadline))
+      (when (file-exists-p my/mpv-socket-file)
+        (condition-case nil
+            (progn
+              (my/mpv--send-raw
+               (json-encode '((command . ["get_version"]))) 0.5)
+              (setq ready t))
+          (error nil)))
+      (unless ready (sleep-for 0.05)))
+    ready))
+
+(defun my/mpv--ensure-server ()
+  "Start the persistent mpv process unless it is already running."
+  (unless (my/mpv--running-p)
+    (when (process-live-p my/mpv--process)
+      (ignore-errors (delete-process my/mpv--process)))
+    (setq my/mpv--process nil)
+    (unless (executable-find my/mpv-program)
+      (user-error "Cannot find mpv executable: %s" my/mpv-program))
+    (when (file-exists-p my/mpv-socket-file)
+      (ignore-errors (delete-file my/mpv-socket-file)))
+    (setq my/mpv--process
+          (make-process
+           :name "my-mpv"
+           :buffer (generate-new-buffer-name " *my-mpv-process*")
+           :command (append
+                     (list my/mpv-program
+                           "--no-video" "--audio-display=no" "--force-window=no"
+                           "--idle=yes" "--no-terminal" "--keep-open=no"
+                           "--save-position-on-quit=no" "--resume-playback=no")
+                     my/mpv-extra-arguments
+                     (list (concat "--input-ipc-server=" my/mpv-socket-file)))
+           :coding 'utf-8
+           :noquery t
+           :sentinel #'my/mpv--sentinel))
+    (unless (my/mpv--wait-for-socket)
+      (when (process-live-p my/mpv--process)
+        (ignore-errors (delete-process my/mpv--process)))
+      (setq my/mpv--process nil)
+      (user-error "mpv failed to start (socket %s not ready)" my/mpv-socket-file)))
+  my/mpv--process)
+
+(defun my/mpv--require-running ()
+  "Signal a user error unless the Emacs mpv process is running."
+  (unless (my/mpv--running-p)
+    (user-error "mpv is not running (play a station or track first)")))
+
+(defun my/mpv--shutdown ()
+  "Stop the Emacs-owned mpv process when Emacs exits."
+  (when (process-live-p my/mpv--process)
+    (ignore-errors (my/mpv--request "quit"))
+    (ignore-errors (delete-process my/mpv--process)))
+  (setq my/mpv--process nil)
+  (when (file-exists-p my/mpv-socket-file)
+    (ignore-errors (delete-file my/mpv-socket-file))))
+
+(add-hook 'kill-emacs-hook #'my/mpv--shutdown)
+
+;;
+;; -> mpv-player: status and panel formatting
+;;
+(defun my/mpv--metadata-value (metadata key)
+  "Return KEY from mpv METADATA hash table."
+  (and (hash-table-p metadata)
+       (gethash key metadata)))
+
+(defun my/mpv--format-time (seconds)
+  "Format SECONDS as mm:ss or h:mm:ss."
+  (and (numberp seconds)
+       (let* ((total (max 0 (round seconds)))
+              (h (/ total 3600))
+              (m (/ (% total 3600) 60))
+              (s (% total 60)))
+         (if (> h 0)
+             (format "%d:%02d:%02d" h m s)
+           (format "%d:%02d" m s)))))
+
+(defun my/mpv--state ()
+  "Return a plist describing the current mpv state."
+  (list :idle (my/mpv--get "idle-active")
+        :pause (my/mpv--get "pause")
+        :title (my/mpv--get "media-title")
+        :metadata (my/mpv--get "metadata")
+        :path (my/mpv--get "path")
+        :time-pos (my/mpv--get "time-pos")
+        :duration (my/mpv--get "duration")
+        :volume (my/mpv--get "volume")
+        :mute (my/mpv--get "mute")
+        :playlist-pos (my/mpv--get "playlist-pos")
+        :playlist-count (my/mpv--get "playlist-count")))
+
+(defun my/mpv--url-p (string)
+  "Return non-nil when STRING looks like a URL."
+  (and (stringp string)
+       (string-match-p "\\`[a-zA-Z][a-zA-Z0-9+.-]*://" string)))
+
+(defun my/mpv--state-title (state)
+  "Return a human-readable title for STATE."
+  (let* ((metadata (plist-get state :metadata))
+         (icy (my/mpv--metadata-value metadata "icy-title"))
+         (artist (my/mpv--metadata-value metadata "artist"))
+         (title (my/mpv--metadata-value metadata "title"))
+         (media-title (plist-get state :title))
+         (path (plist-get state :path)))
+    (cond
+     ((and (stringp icy) (not (string-empty-p icy))) icy)
+     ((and (stringp artist) (stringp title))
+      (format "%s — %s" artist title))
+     ((and (stringp title) (not (string-empty-p title))) title)
+     ((and (stringp path) (my/mpv--url-p path) my/mpv--last-label)
+      my/mpv--last-label)
+     ((and (stringp media-title) (not (string-empty-p media-title))
+           (not (my/mpv--url-p media-title)))
+      media-title)
+     ((and (stringp path) (not (string-empty-p path)))
+      (file-name-nondirectory path))
+     (my/mpv--last-label)
+     ((and (stringp media-title) (not (string-empty-p media-title))) media-title))))
+
+(defun my/mpv--volume-bar (volume)
+  "Return a ten-cell ASCII volume bar for VOLUME."
+  (let* ((pct (max 0 (min 100 (round volume))))
+         (filled (/ (+ pct 5) 10)))
+    (format "[%s%s]" (make-string filled ?#) (make-string (- 10 filled) ?-))))
+
+(defun my/mpv--panel-help ()
+  "Return the key help text shown at the bottom of the mpv panel."
+  (concat
+   "Keys\n"
+   "  SPC play/pause   n next   p previous   x stop   f/b seek +/-10s\n"
+   "  + / - volume     m mute   g refresh panel\n"
+   "  r station…       R search Radio Browser…   u URL…\n"
+   "  a NAS album…     A shuffle album…          t NAS track…\n"
+   "  c Christmas      d directory…              o local file…\n"
+   "  L refresh library  q quit panel\n"))
+
+(defun my/mpv--panel-content (state)
+  "Return the mpv panel text for STATE, or a not-running notice."
+  (if (not state)
+      (concat "mpv — not running\n"
+              "----------------------------------------\n"
+              "Press r for a radio station, a for a NAS album, "
+              "or c for Christmas music.\n\n"
+              (my/mpv--panel-help))
+    (let* ((idle (plist-get state :idle))
+           (paused (plist-get state :pause))
+           (status (cond (idle "Stopped") (paused "Paused") (t "Playing")))
+           (title (if idle "—" (or (my/mpv--state-title state) "—")))
+           (metadata (plist-get state :metadata))
+           (album (my/mpv--metadata-value metadata "album"))
+           (volume (or (plist-get state :volume) 0))
+           (mute (plist-get state :mute))
+           (pos (plist-get state :time-pos))
+           (dur (plist-get state :duration))
+           (pl-pos (plist-get state :playlist-pos))
+           (pl-count (plist-get state :playlist-count)))
+      (concat
+       (format "mpv — %s\n" status)
+       "----------------------------------------\n"
+       (format "Title:  %s\n" title)
+       (when (and album (stringp album) (not (string= album title)))
+         (format "Album:  %s\n" album))
+       (if idle
+           "Time:   —\n"
+         (format "Time:   %s\n"
+                 (if (numberp dur)
+                     (format "%s / %s" (my/mpv--format-time pos)
+                             (my/mpv--format-time dur))
+                   "live stream")))
+       (format "Volume: %d%%  %s%s\n"
+               (round volume) (my/mpv--volume-bar volume)
+               (if mute "  [muted]" ""))
+       (when (and (not idle) pl-count (> pl-count 0))
+         (format "Queue:  %d / %d\n" (1+ (or pl-pos 0)) pl-count))
+       "\n"
+       (my/mpv--panel-help)))))
+
+(defun my/mpv--panel-redraw ()
+  "Redraw the mpv panel buffer if it exists and is in `my/mpv-panel-mode'."
+  (when-let* ((buf (get-buffer my/mpv-panel-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'my/mpv-panel-mode)
+          (let ((inhibit-read-only t)
+                (pos (point))
+                (state (and (my/mpv--running-p) (my/mpv--state))))
+            (erase-buffer)
+            (insert (my/mpv--panel-content state))
+            (goto-char (min pos (point-max)))))))))
+
+(defun my/mpv--panel-tick ()
+  "Refresh the mpv panel if it is visible in a window.
+Skip the refresh while another IPC request is waiting for a reply."
+  (unless my/mpv--ipc-busy
+    (let ((my/mpv--ipc-busy t))
+      (when-let* ((buf (get-buffer my/mpv-panel-buffer-name)))
+        (when (and (buffer-live-p buf)
+                   (get-buffer-window buf t))
+          (my/mpv--panel-redraw))))))
+
+(defun my/mpv--panel-ensure-timer ()
+  "Ensure the mpv panel refresh timer is running."
+  (unless (timerp my/mpv--panel-timer)
+    (setq my/mpv--panel-timer
+          (run-at-time 1 1 #'my/mpv--panel-tick))))
+
+(defun my/mpv--panel-cancel-timer ()
+  "Cancel the mpv panel refresh timer."
+  (when (timerp my/mpv--panel-timer)
+    (cancel-timer my/mpv--panel-timer))
+  (setq my/mpv--panel-timer nil))
+
+;;
+;; -> mpv-player: playback and library commands
+;;
+(defun my/mpv--play-items (items &optional shuffle label)
+  "Replace mpv's playlist with ITEMS and start playing the first.
+With SHUFFLE non-nil shuffle the playlist before playing.  LABEL is
+an optional description used in messages and as a title fallback."
+  (unless items
+    (user-error "No playable items"))
+  (let ((label (or label (file-name-nondirectory (car items)))))
+    (my/mpv--ensure-server)
+    ;; `playlist-clear' keeps the current entry playing; stop it first.
+    (my/mpv--command "stop")
+    (my/mpv--command "playlist-clear")
+    (dolist (item items)
+      (my/mpv--command "loadfile" item "append"))
+    (when shuffle
+      (my/mpv--command "playlist-shuffle"))
+    (my/mpv--command "set_property" "pause" (my/mpv--bool nil))
+    (my/mpv--command "set_property" "playlist-pos" 0)
+    (setq my/mpv--last-label label)
+    (my/mpv--panel-redraw)
+    (message "mpv ▶ %s%s" label
+             (cond ((and shuffle (> (length items) 1)) " (shuffled)")
+                   ((> (length items) 1) (format " (%d tracks)" (length items)))
+                   (t "")))))
+
+(defun my/mpv-play-station ()
+  "Play an internet radio station from `my/mpv-stations'."
+  (interactive)
+  (let ((choices nil)
+        (entries (make-hash-table :test 'equal)))
+    (dolist (station my/mpv-stations)
+      (let* ((name (nth 0 station))
+             (url (nth 1 station))
+             (category (or (nth 2 station) "Radio"))
+             (choice (format "[%s] %s" category name)))
+        (puthash choice (cons url name) entries)
+        (push choice choices)))
+    (unless choices
+      (user-error "No stations configured in `my/mpv-stations'"))
+    (let* ((choice (completing-read "Station: " (nreverse choices) nil t))
+           (entry (gethash choice entries)))
+      (my/mpv--play-items (list (car entry)) nil (cdr entry))
+      (setq my/mpv--last-url (car entry)))))
+
+(defun my/mpv-play-url (url)
+  "Play stream or file URL in mpv."
+  (interactive
+   (list (read-string "Stream URL: " nil nil
+                      (or my/mpv--last-url
+                          (let ((clip (car kill-ring)))
+                            (and (stringp clip)
+                                 (my/mpv--url-p clip)
+                                 clip))))))
+  (setq url (string-trim url))
+  (unless (my/mpv--url-p url)
+    (user-error "Not a URL: %s" url))
+  (let ((label (if (string-match "\\`[a-zA-Z][a-zA-Z0-9+.-]*://\\([^/]+\\)" url)
+                   (match-string 1 url)
+                 url)))
+    (my/mpv--play-items (list url) nil label)
+    (setq my/mpv--last-url url)))
+
+(defun my/mpv--radio-browser-search (query)
+  "Search radio-browser.info for stations matching QUERY.
+Return a list of station hash tables."
+  (let* ((url (concat "https://de1.api.radio-browser.info/json/stations/search"
+                      "?hidebroken=true&order=clickcount&reverse=true&limit=40&name="
+                      (url-hexify-string query)))
+         (url-request-extra-headers
+          '(("User-Agent" . "emacs-mpv-interface/1.0")
+            ("Accept" . "application/json")))
+         (buf (url-retrieve-synchronously url t t 10)))
+    (unless buf
+      (user-error "Radio Browser request timed out"))
+    (unwind-protect
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (unless (re-search-forward "\r?\n\r?\n" nil t)
+            (user-error "Malformed response from Radio Browser"))
+          (condition-case err
+              (json-parse-buffer :object-type 'hash-table
+                                 :array-type 'list
+                                 :false-object nil
+                                 :null-object nil)
+            (error
+             (user-error "Could not parse Radio Browser response: %s"
+                         (error-message-string err)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun my/mpv-search-station (query)
+  "Search radio-browser.info for QUERY and play a chosen station."
+  (interactive (list (read-string "Search radio stations: " nil nil
+                                  my/mpv--last-search)))
+  (let ((query (string-trim query)))
+    (when (string-empty-p query)
+      (user-error "Empty search"))
+    (setq my/mpv--last-search query)
+    (let ((stations (my/mpv--radio-browser-search query))
+          (choices nil)
+          (seen (make-hash-table :test 'equal))
+          (entries (make-hash-table :test 'equal)))
+      (unless stations
+        (user-error "No stations found for %s" query))
+      (dolist (station stations)
+        (let* ((name (or (gethash "name" station) "Unnamed"))
+               (url (or (gethash "url_resolved" station)
+                        (gethash "url" station)))
+               (country (or (gethash "country" station) "?"))
+               (codec (or (gethash "codec" station) ""))
+               (bitrate (gethash "bitrate" station))
+               (details (concat country
+                                (when (and (stringp codec)
+                                           (not (string-empty-p codec)))
+                                  (format ", %s" codec))
+                                (when (and (numberp bitrate) (> bitrate 0))
+                                  (format " %dk" bitrate)))))
+          (when (and (stringp url) (not (string-empty-p url)))
+            (let ((base (format "%s — %s" name details))
+                  (label nil)
+                  (n 1))
+              (setq label base)
+              (while (gethash label seen)
+                (setq n (1+ n)
+                      label (format "%s (%d)" base n)))
+              (puthash label t seen)
+              (puthash label (cons url name) entries)
+              (push label choices)))))
+      (unless choices
+        (user-error "No playable stations found for %s" query))
+      (let* ((choice (completing-read "Station: " (nreverse choices) nil t))
+             (entry (gethash choice entries)))
+        (my/mpv--play-items (list (car entry)) nil (cdr entry))
+        (setq my/mpv--last-url (car entry))))))
+
+(defun my/mpv--audio-regexp ()
+  "Return a regexp matching files with `my/mpv-audio-extensions'."
+  (concat "\\.\\(?:"
+          (mapconcat #'regexp-quote my/mpv-audio-extensions "\\|")
+          "\\)\\'"))
+
+(defun my/mpv--library-tracks (&optional refresh)
+  "Return all audio tracks under `my/mpv-library-dir'.
+The scan is cached; REFRESH forces a new scan."
+  (when (or refresh
+            (null my/mpv--library-cache)
+            (not (equal (car my/mpv--library-cache) my/mpv-library-dir)))
+    (unless (file-directory-p my/mpv-library-dir)
+      (user-error "Music library not found: %s" my/mpv-library-dir))
+    (let ((case-fold-search t))
+      (setq my/mpv--library-cache
+            (cons my/mpv-library-dir
+                  (sort (directory-files-recursively
+                         my/mpv-library-dir (my/mpv--audio-regexp))
+                        #'string<)))))
+  (cdr my/mpv--library-cache))
+
+(defun my/mpv--library-albums (&optional refresh)
+  "Return an alist of (ALBUM . TRACKS) for `my/mpv-library-dir'.
+Each direct subdirectory containing audio files is an album; loose
+files in the library root are grouped under \"[Loose tracks]\"."
+  (let* ((tracks (my/mpv--library-tracks refresh))
+         (root (file-name-as-directory (expand-file-name my/mpv-library-dir)))
+         (albums (make-hash-table :test 'equal))
+         (order nil))
+    (dolist (file tracks)
+      (let* ((rel (file-relative-name file root))
+             (slash (string-search "/" rel)))
+        (if slash
+            (let ((name (substring rel 0 slash)))
+              (unless (gethash name albums)
+                (push name order))
+              (push file (gethash name albums)))
+          (unless (gethash "[Loose tracks]" albums)
+            (push "[Loose tracks]" order))
+          (push file (gethash "[Loose tracks]" albums)))))
+    (mapcar (lambda (name)
+              (cons name (sort (gethash name albums) #'string<)))
+            (sort order #'string<))))
+
+(defun my/mpv-play-nas-album (&optional shuffle)
+  "Play an album from the NAS music library.
+With a prefix argument SHUFFLE the album's tracks are shuffled."
+  (interactive "P")
+  (let ((choices nil)
+        (entries (make-hash-table :test 'equal)))
+    (dolist (album (my/mpv--library-albums))
+      (let* ((name (car album))
+             (tracks (cdr album))
+             (choice (format "%s (%d tracks)" name (length tracks))))
+        (puthash choice album entries)
+        (push choice choices)))
+    (unless choices
+      (user-error "No albums found in %s" my/mpv-library-dir))
+    (let* ((prompt (if shuffle "Shuffle album: " "Album: "))
+           (choice (completing-read prompt (nreverse choices) nil t))
+           (album (gethash choice entries)))
+      (my/mpv--play-items (cdr album) (and shuffle t) (car album)))))
+
+(defun my/mpv-play-nas-track ()
+  "Play a single audio track from the NAS music library."
+  (interactive)
+  (let* ((tracks (my/mpv--library-tracks))
+         (root (file-name-as-directory (expand-file-name my/mpv-library-dir)))
+         (choices (mapcar (lambda (file) (file-relative-name file root)) tracks)))
+    (unless choices
+      (user-error "No tracks found in %s" my/mpv-library-dir))
+    (let* ((choice (completing-read "Track: " choices nil t))
+           (file (expand-file-name choice root)))
+      (my/mpv--play-items (list file) nil choice))))
+
+(defun my/mpv--christmas-p (file)
+  "Return non-nil when FILE's path looks like Christmas music."
+  (let ((case-fold-search t))
+    (and (string-match-p
+          (concat "christmas\\|xmas\\|\\bnoel\\b\\|jingle\\|santa\\|\\bholly\\b"
+                  "\\|frosty\\|rudolph\\|weihnacht\\|silent[-_ ]night"
+                  "\\|deck[-_ ]the[-_ ]halls")
+          file)
+         (not (string-match-p "feat[._ ]+noel\\b" file)))))
+
+(defun my/mpv-play-christmas ()
+  "Play all Christmas tracks from the NAS music library, shuffled."
+  (interactive)
+  (let ((tracks (cl-remove-if-not #'my/mpv--christmas-p
+                                  (my/mpv--library-tracks))))
+    (unless tracks
+      (user-error "No Christmas tracks found in %s" my/mpv-library-dir))
+    (my/mpv--play-items tracks t
+                        (format "Christmas (%d tracks)" (length tracks)))))
+
+(defun my/mpv-play-directory (directory &optional shuffle)
+  "Play all audio files under DIRECTORY.
+With a prefix argument SHUFFLE the tracks are shuffled."
+  (interactive
+   (list (read-directory-name "Directory: " my/mpv-library-dir)
+         current-prefix-arg))
+  (let ((case-fold-search t))
+    (let ((files (sort (directory-files-recursively
+                        (expand-file-name directory)
+                        (my/mpv--audio-regexp))
+                       #'string<)))
+      (my/mpv--play-items files (and shuffle t)
+                          (file-name-nondirectory
+                           (directory-file-name (expand-file-name directory)))))))
+
+(defun my/mpv-play-file (file)
+  "Play a local audio FILE in mpv."
+  (interactive
+   (list (read-file-name "Audio file: "
+                         (file-name-as-directory
+                          (expand-file-name my/mpv-library-dir)))))
+  (let ((path (expand-file-name file)))
+    (unless (file-readable-p path)
+      (user-error "File not readable: %s" path))
+    (my/mpv--play-items (list path) nil
+                        (file-name-sans-extension
+                         (file-name-nondirectory path)))))
+
+(defun my/mpv-refresh-library ()
+  "Rescan the NAS music library and report its size."
+  (interactive)
+  (let ((tracks (my/mpv--library-tracks t)))
+    (message "mpv library: %d tracks in %d albums"
+             (length tracks) (length (my/mpv--library-albums)))))
+
+;;
+;; -> mpv-player: playback controls
+;;
+(defun my/mpv-toggle-pause ()
+  "Pause or resume mpv playback."
+  (interactive)
+  (my/mpv--require-running)
+  (when (my/mpv--get "idle-active")
+    (user-error "mpv is idle"))
+  (if (my/mpv--get "pause")
+      (progn
+        (my/mpv--command "set_property" "pause" (my/mpv--bool nil))
+        (message "mpv ▶ Playing"))
+    (my/mpv--command "set_property" "pause" (my/mpv--bool t))
+    (message "mpv ⏸ Paused"))
+  (my/mpv--panel-redraw))
+
+(defun my/mpv-stop ()
+  "Stop mpv playback."
+  (interactive)
+  (my/mpv--require-running)
+  (my/mpv--command "stop")
+  (my/mpv--panel-redraw)
+  (message "mpv stopped"))
+
+(defun my/mpv-next ()
+  "Play the next entry in the mpv playlist."
+  (interactive)
+  (my/mpv--require-running)
+  (my/mpv--command "playlist-next")
+  (my/mpv--panel-redraw)
+  (message "mpv next"))
+
+(defun my/mpv-prev ()
+  "Play the previous entry in the mpv playlist."
+  (interactive)
+  (my/mpv--require-running)
+  (my/mpv--command "playlist-prev")
+  (my/mpv--panel-redraw)
+  (message "mpv previous"))
+
+(defun my/mpv--adjust-volume (delta)
+  "Adjust mpv volume by DELTA percentage points."
+  (my/mpv--require-running)
+  (let* ((current (or (my/mpv--get "volume") 100))
+         (new (max 0 (min 100 (+ current delta)))))
+    (my/mpv--command "set_property" "volume" new)
+    (my/mpv--panel-redraw)
+    (message "mpv volume: %d%%" (round new))))
+
+(defun my/mpv-volume-up ()
+  "Increase mpv volume by `my/mpv-volume-step' percent."
+  (interactive)
+  (my/mpv--adjust-volume my/mpv-volume-step))
+
+(defun my/mpv-volume-down ()
+  "Decrease mpv volume by `my/mpv-volume-step' percent."
+  (interactive)
+  (my/mpv--adjust-volume (- my/mpv-volume-step)))
+
+(defun my/mpv-toggle-mute ()
+  "Toggle mpv audio mute."
+  (interactive)
+  (my/mpv--require-running)
+  (let ((muted (my/mpv--get "mute")))
+    (my/mpv--command "set_property" "mute" (my/mpv--bool (not muted)))
+    (my/mpv--panel-redraw)
+    (message "mpv %s" (if muted "unmuted" "muted"))))
+
+(defun my/mpv--seek (delta)
+  "Seek mpv playback by DELTA seconds."
+  (my/mpv--require-running)
+  (my/mpv--command "seek" delta "relative")
+  (my/mpv--panel-redraw)
+  (message "mpv seek %s%ds" (if (> delta 0) "+" "") delta))
+
+(defun my/mpv-seek-forward ()
+  "Seek forward ten seconds."
+  (interactive)
+  (my/mpv--seek 10))
+
+(defun my/mpv-seek-backward ()
+  "Seek backward ten seconds."
+  (interactive)
+  (my/mpv--seek -10))
+
+(defun my/mpv-status ()
+  "Show mpv playback status in the echo area."
+  (interactive)
+  (if (not (my/mpv--running-p))
+      (message "mpv: not running")
+    (let* ((state (my/mpv--state))
+           (idle (plist-get state :idle))
+           (paused (plist-get state :pause))
+           (volume (plist-get state :volume))
+           (mute (plist-get state :mute))
+           (pos (plist-get state :time-pos))
+           (dur (plist-get state :duration))
+           (pl-pos (plist-get state :playlist-pos))
+           (pl-count (plist-get state :playlist-count))
+           (parts nil))
+      (when (and (not idle) (numberp pos) (numberp dur))
+        (push (format "%s / %s" (my/mpv--format-time pos)
+                      (my/mpv--format-time dur))
+              parts))
+      (when (and (not idle) (null dur))
+        (push "live" parts))
+      (when (numberp volume)
+        (push (format "vol %d%%%s" (round volume) (if mute " muted" "")) parts))
+      (when (and (not idle) pl-count (> pl-count 0))
+        (push (format "%d/%d" (1+ (or pl-pos 0)) pl-count) parts))
+      (message "mpv %s%s%s"
+               (cond (idle "stopped") (paused "paused") (t "playing"))
+               (if idle "" (format ": %s"
+                                   (or (my/mpv--state-title state) "?")))
+               (if parts
+                   (concat "  [" (string-join (nreverse parts) " · ") "]")
+                 "")))))
+
+;;
+;; -> mpv-player: control panel
+;;
+(defvar my/mpv-panel-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "SPC") #'my/mpv-toggle-pause)
+    (define-key map (kbd "n") #'my/mpv-next)
+    (define-key map (kbd "p") #'my/mpv-prev)
+    (define-key map (kbd "x") #'my/mpv-stop)
+    (define-key map (kbd "f") #'my/mpv-seek-forward)
+    (define-key map (kbd "b") #'my/mpv-seek-backward)
+    (define-key map (kbd "+") #'my/mpv-volume-up)
+    (define-key map (kbd "-") #'my/mpv-volume-down)
+    (define-key map (kbd "m") #'my/mpv-toggle-mute)
+    (define-key map (kbd "r") #'my/mpv-play-station)
+    (define-key map (kbd "R") #'my/mpv-search-station)
+    (define-key map (kbd "u") #'my/mpv-play-url)
+    (define-key map (kbd "a") #'my/mpv-play-nas-album)
+    (define-key map (kbd "A")
+      (lambda () (interactive) (my/mpv-play-nas-album '(4))))
+    (define-key map (kbd "t") #'my/mpv-play-nas-track)
+    (define-key map (kbd "c") #'my/mpv-play-christmas)
+    (define-key map (kbd "d") #'my/mpv-play-directory)
+    (define-key map (kbd "o") #'my/mpv-play-file)
+    (define-key map (kbd "L") #'my/mpv-refresh-library)
+    (define-key map (kbd "g") #'my/mpv-panel-refresh)
+    (define-key map (kbd "q") #'quit-window)
+    map)
+  "Keymap for `my/mpv-panel-mode'.")
+
+(define-derived-mode my/mpv-panel-mode special-mode "mpv"
+  "Major mode for the mpv control panel.
+\\{my/mpv-panel-mode-map}"
+  (setq-local revert-buffer-function
+              (lambda (_ignore-auto _noconfirm) (my/mpv-panel-refresh)))
+  (add-hook 'kill-buffer-hook #'my/mpv--panel-cancel-timer nil t))
+
+(defun my/mpv-panel-refresh ()
+  "Refresh the mpv control panel."
+  (interactive)
+  (my/mpv--panel-redraw))
+
+(defun my/mpv-panel ()
+  "Open or focus the mpv control panel."
+  (interactive)
+  (let ((buf (get-buffer-create my/mpv-panel-buffer-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'my/mpv-panel-mode)
+        (my/mpv-panel-mode))
+      (my/mpv--panel-ensure-timer)
+      (let ((inhibit-read-only t)
+            (state (and (my/mpv--running-p) (my/mpv--state))))
+        (erase-buffer)
+        (insert (my/mpv--panel-content state))
+        (goto-char (point-min))))
+    (pop-to-buffer buf)))
+
+(unless noninteractive
+  (require 'transient)
+
+  (transient-define-prefix my/mpv-menu ()
+    "mpv — internet radio and NAS music."
+    [["Playback"
+      ("SPC" "play/pause" my/mpv-toggle-pause)
+      ("n"   "next" my/mpv-next)
+      ("p"   "previous" my/mpv-prev)
+      ("x"   "stop" my/mpv-stop)
+      ("f"   "seek +10s" my/mpv-seek-forward)
+      ("b"   "seek -10s" my/mpv-seek-backward)
+      ("+"   "volume up" my/mpv-volume-up)
+      ("-"   "volume down" my/mpv-volume-down)
+      ("m"   "mute/unmute" my/mpv-toggle-mute)]
+     ["Radio"
+      ("r" "play station…" my/mpv-play-station)
+      ("R" "search Radio Browser…" my/mpv-search-station)
+      ("u" "play URL…" my/mpv-play-url)]
+     ["NAS collection"
+      ("a" "play album…" my/mpv-play-nas-album)
+      ("A" "shuffle album…"
+       (lambda () (interactive) (my/mpv-play-nas-album '(4))))
+      ("t" "play track…" my/mpv-play-nas-track)
+      ("c" "play Christmas music" my/mpv-play-christmas)
+      ("d" "play directory…" my/mpv-play-directory)
+      ("o" "play local file…" my/mpv-play-file)]
+     ["Panel"
+      ("w" "open player panel" my/mpv-panel)
+      ("s" "show status" my/mpv-status)
+      ("L" "rescan NAS library" my/mpv-refresh-library)]])
+
+  (define-key my-overrides-mode-map (kbd "C-c x") #'my/mpv-menu))
 #+end_src

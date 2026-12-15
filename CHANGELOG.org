@@ -10,6 +10,14 @@ This document contains the release notes for Emacs-enhanced
 
 * Versions
 
+** <2026-12-15>
+
+Add an mpv music player interface
+
+- Added =my/mpv-menu= on =C-c x=: a transient for playback controls, curated internet stations (=my/mpv-stations=), on-demand Radio Browser search, and NAS library playback.
+- Added the live =*mpv*= control panel (=my/mpv-panel= / =my/mpv-panel-mode=) and =my/mpv-status=, driven over mpv's JSON IPC socket with a persistent idle mpv process.
+- Added NAS collection commands: =my/mpv-play-nas-album= (prefix arg shuffles), =my/mpv-play-nas-track=, =my/mpv-play-christmas=, =my/mpv-play-directory=, =my/mpv-play-file=, and =my/mpv-refresh-library=.
+
 ** <2026-11-19>
 
 Rebind the autosuggest toggle
