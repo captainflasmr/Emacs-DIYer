@@ -3987,8 +3987,16 @@ intermediate ODT is left next to the DOCX."
   :type 'integer
   :group 'convenience)
 
-(defcustom my/mpv-upnext-count 5
-  "Number of upcoming tracks shown in the mpv panel."
+(defcustom my/mpv-cover-cache-dir
+  (expand-file-name "emacs-mpv-covers"
+                    (or (getenv "XDG_CACHE_HOME")
+                        (expand-file-name "~/.cache")))
+  "Directory where mpv cover art thumbnails are cached."
+  :type 'directory
+  :group 'convenience)
+
+(defcustom my/mpv-cover-size 160
+  "Maximum width and height in pixels of mpv cover art in the panel."
   :type 'integer
   :group 'convenience)
 
@@ -4040,14 +4048,14 @@ Each entry is a list of NAME, STREAM-URL and CATEGORY."
 (defvar my/mpv-panel-buffer-name "*mpv*"
   "Buffer name of the mpv control panel.")
 
-(defvar my/mpv-playlist-buffer-name "*mpv-playlist*"
-  "Buffer name of the mpv playlist view.")
-
 (defvar-local my/mpv--panel-timer nil
   "Refresh timer for the mpv control panel.")
 
-(defvar-local my/mpv--playlist-timer nil
-  "Refresh timer for the mpv playlist view.")
+(defvar my/mpv--cover-cache (make-hash-table :test 'equal)
+  "Map of cover cache keys to thumbnail paths or `none'.")
+
+(defvar my/mpv--cover-image-cache (make-hash-table :test 'equal)
+  "Map of cover thumbnail paths to Emacs image objects.")
 
 (defvar my/mpv--ipc-busy nil
   "Non-nil while Emacs is waiting for an mpv IPC reply.")
@@ -4281,6 +4289,157 @@ When STATE is non-nil read the loop properties from STATE."
      (my/mpv--last-label)
      ((and (stringp media-title) (not (string-empty-p media-title))) media-title))))
 
+(defun my/mpv--file-nonempty-p (file)
+  "Return non-nil when FILE exists and is not empty."
+  (and (file-exists-p file)
+       (> (or (file-attribute-size (file-attributes file)) 0) 0)))
+
+(defun my/mpv--truename-as-directory (file)
+  "Return FILE resolved through symlinks with a trailing slash."
+  (file-name-as-directory (file-truename file)))
+
+(defun my/mpv--cover-key (path)
+  "Return the cover cache key for audio PATH."
+  (let* ((file (expand-file-name path))
+         (dir (my/mpv--truename-as-directory (file-name-directory file)))
+         (root (my/mpv--truename-as-directory my/mpv-library-dir)))
+    (if (equal dir root) (file-truename file) dir)))
+
+(defun my/mpv--find-folder-cover (path)
+  "Return a cover image file near audio PATH, or nil."
+  (let* ((root (my/mpv--truename-as-directory my/mpv-library-dir))
+         (dir (my/mpv--truename-as-directory
+               (file-name-directory (expand-file-name path))))
+         (case-fold-search t)
+         (found nil)
+         (depth 0))
+    (while (and (not found) (<= depth 2) (string-prefix-p root dir))
+      (let ((case-fold-search t))
+        (setq found
+              (cl-find-if
+               (lambda (file)
+                 (string-match-p
+                  "\\`\\(?:cover\\|folder\\|front\\|album\\)\\.\\(?:jpe?g\\|png\\|webp\\)\\'"
+                  (file-name-nondirectory file)))
+               (directory-files dir t))))
+      (setq depth (1+ depth)
+            dir (file-name-directory (directory-file-name dir))))
+    found))
+
+(defun my/mpv--extract-cover-raw (path output)
+  "Extract embedded cover art from audio PATH into OUTPUT.
+Return non-nil when artwork was written."
+  (ignore-errors (delete-file output))
+  (let ((exiftool (executable-find "exiftool")))
+    (cond
+     ((and exiftool
+           (with-temp-buffer
+             (set-buffer-multibyte nil)
+             (let ((status (call-process exiftool nil t nil "-b" "-Picture" path)))
+               (and (eql status 0)
+                    (> (buffer-size) 0)
+                    (progn
+                      (write-region (point-min) (point-max) output nil 'silent)
+                      (my/mpv--file-nonempty-p output))))))
+      t)
+     ((executable-find "ffmpeg")
+      (let ((status (call-process (executable-find "ffmpeg") nil nil nil
+                                  "-v" "error" "-nostdin" "-i" path
+                                  "-map" "0:v:0" "-frames:v" "1"
+                                  "-c:v" "mjpeg" "-f" "image2" "-y"
+                                  output)))
+        (and (eql status 0)
+             (my/mpv--file-nonempty-p output))))
+     (t nil))))
+
+(defun my/mpv--make-thumbnail (source output)
+  "Write a cover thumbnail from SOURCE to OUTPUT using ImageMagick."
+  (let ((program (or (executable-find "magick")
+                     (executable-find "convert"))))
+    (when program
+      (let ((status (call-process program nil nil nil
+                                  source "-thumbnail"
+                                  (format "%dx%d" my/mpv-cover-size
+                                          my/mpv-cover-size)
+                                  "-strip" "-quality" "85" output)))
+        (and (eql status 0)
+             (my/mpv--file-nonempty-p output))))))
+
+(defun my/mpv--build-cover-thumbnail (path key)
+  "Extract and cache a cover thumbnail for audio PATH under KEY."
+  (let* ((cache-dir (file-name-as-directory
+                     (expand-file-name my/mpv-cover-cache-dir)))
+         (hash (md5 key))
+         (final (expand-file-name (concat hash ".jpg") cache-dir))
+         (raw (expand-file-name (concat hash "-raw.img") cache-dir)))
+    (make-directory cache-dir t)
+    (if (file-exists-p final)
+        final
+      (let ((raw-source nil)
+            (folder (my/mpv--find-folder-cover path))
+            result)
+        (when (my/mpv--extract-cover-raw path raw)
+          (setq raw-source raw))
+        (when (and raw-source (my/mpv--make-thumbnail raw-source final))
+          (setq result final))
+        (when (and (not result) folder
+                   (my/mpv--make-thumbnail folder final))
+          (setq result final))
+        (when (and (not result) raw-source
+                   (not (or (executable-find "magick")
+                            (executable-find "convert"))))
+          (setq result raw-source))
+        (when (and raw-source (not (equal result raw-source))
+                   (file-exists-p raw))
+          (ignore-errors (delete-file raw)))
+        result))))
+
+(defun my/mpv--cover-thumbnail-for-path (path)
+  "Return a cached cover thumbnail path for audio PATH, or nil."
+  (when (and (stringp path)
+             (not (my/mpv--url-p path))
+             (file-readable-p path))
+    (condition-case nil
+        (let* ((key (my/mpv--cover-key path))
+               (cached (gethash key my/mpv--cover-cache 'unknown)))
+          (cond
+           ((and (stringp cached) (file-exists-p cached)) cached)
+           ((eq cached 'none) nil)
+           (t
+            (let ((thumb (my/mpv--build-cover-thumbnail path key)))
+              (puthash key (or thumb 'none) my/mpv--cover-cache)
+              thumb))))
+      (error nil))))
+
+(defun my/mpv--cover-image (state)
+  "Return an Emacs image object for STATE's cover art, or nil."
+  (when (and state
+             (not (plist-get state :idle))
+             (stringp (plist-get state :path)))
+    (let ((thumbnail (my/mpv--cover-thumbnail-for-path
+                      (plist-get state :path))))
+      (when (and thumbnail (file-exists-p thumbnail))
+        (or (gethash thumbnail my/mpv--cover-image-cache)
+            (condition-case nil
+                (let* ((type (cond
+                               ((string-match-p "\\.jpe?g\\'" thumbnail) 'jpeg)
+                               ((string-match-p "\\.png\\'" thumbnail) 'png)
+                               (t nil)))
+                       (image (create-image thumbnail type nil)))
+                  (when image
+                    (puthash thumbnail image my/mpv--cover-image-cache)
+                    image))
+              (error nil)))))))
+
+(defun my/mpv--cover-display (state)
+  "Return a propertized cover image string for STATE, or empty string."
+  (if (not (display-images-p))
+      ""
+    (let ((image (my/mpv--cover-image state)))
+      (if image
+          (concat (propertize " " 'display image) "\n\n")
+        ""))))
+
 (defun my/mpv--volume-bar (volume)
   "Return a ten-cell ASCII volume bar for VOLUME."
   (let* ((pct (max 0 (min 100 (round volume))))
@@ -4319,36 +4478,32 @@ When STATE is non-nil read the loop properties from STATE."
            "_" " " (file-name-sans-extension rel)))))
      (t "?"))))
 
-(defun my/mpv--panel-upnext (state)
-  "Return the \"Up next\" panel block for STATE's playlist."
+(defun my/mpv--playlist-lines (state)
+  "Return propertized playlist entry lines for STATE."
   (let* ((playlist (my/mpv--playlist-entries state))
+         (idle (plist-get state :idle))
          (pos (plist-get state :playlist-pos))
-         (count (length playlist)))
-    (if (or (not (integerp pos)) (<= count 0) (> pos (1- count)))
-        "Up next: —\n"
-      (let* ((remaining (max 0 (- count pos 1)))
-             (limit (min (max 1 my/mpv-upnext-count) remaining))
-             (lines nil))
-        (if (<= remaining 0)
-            "Up next: end of playlist\n"
-          (dotimes (i limit)
-            (let* ((idx (+ pos i 1))
-                   (entry (nth idx playlist))
-                   (label (my/mpv--truncate-string
-                           (my/mpv--playlist-entry-label entry) 68)))
-              (push (format "  %3d. %s" (1+ idx) label) lines)))
-          (when (> remaining limit)
-            (push (format "       … and %d more" (- remaining limit)) lines))
-          (concat "Up next:\n"
-                  (mapconcat #'identity (nreverse lines) "\n")
-                  "\n"))))))
+         (lines nil))
+    (dotimes (i (length playlist))
+      (let* ((entry (nth i playlist))
+             (label (my/mpv--playlist-entry-label entry))
+             (current (and (not idle) (eql i pos)))
+             (line (format "%s %3d. %s"
+                           (if current "▶" " ") (1+ i) label)))
+        (setq line (if current
+                       (propertize line 'face 'highlight
+                                   'my/mpv-playlist-index i)
+                     (propertize line 'my/mpv-playlist-index i)))
+        (push line lines)))
+    (nreverse lines)))
 
 (defun my/mpv--panel-help ()
   "Return the key help text shown at the bottom of the mpv panel."
   (concat
    "Keys\n"
    "  SPC play/pause   n next   p previous   x stop   e repeat\n"
-   "  f/b seek +/-10s  + / - volume   m mute   g refresh panel   l playlist\n"
+   "  RET play entry   f/b seek +/-10s  + / - volume   m mute\n"
+   "  g refresh panel  s show status   w open panel   ? menu\n"
    "  r station…       R search Radio Browser…   u URL…\n"
    "  z random songs   a NAS album…     A shuffle album…  t NAS track…\n"
    "  c Christmas      d directory…\n"
@@ -4373,10 +4528,12 @@ When STATE is non-nil read the loop properties from STATE."
            (pos (plist-get state :time-pos))
            (dur (plist-get state :duration))
            (pl-pos (plist-get state :playlist-pos))
-           (pl-count (plist-get state :playlist-count)))
+           (pl-count (plist-get state :playlist-count))
+           (playlist-lines (my/mpv--playlist-lines state)))
       (concat
        (format "mpv — %s\n" status)
        "----------------------------------------\n"
+       (my/mpv--cover-display state)
        (format "Title:  %s\n" title)
        (when (and album (stringp album) (not (string= album title)))
          (format "Album:  %s\n" album))
@@ -4395,96 +4552,19 @@ When STATE is non-nil read the loop properties from STATE."
                  ('all "all")
                  ('one "one")
                  (_ "off")))
-       (when (and (not idle) pl-count (> pl-count 0))
-         (format "Queue:  %d / %d\n" (1+ (or pl-pos 0)) pl-count))
-       (when (and (not idle) pl-count (> pl-count 1))
-         (my/mpv--panel-upnext state))
+       (when pl-count (> pl-count 0)
+         (format "Queue:  %s / %d\n"
+                 (if (integerp pl-pos) (1+ pl-pos) "—")
+                 pl-count))
+       (when playlist-lines
+         (concat "\n"
+                 (mapconcat #'identity playlist-lines "\n")
+                 "\n"))
        "\n"
        (my/mpv--panel-help)))))
 
-(defun my/mpv--playlist-content (state)
-  "Return the mpv playlist buffer text for STATE."
-  (cond
-   ((not state)
-    (concat "mpv playlist — not running\n"
-            "----------------------------------------\n"
-            "Play a station or some NAS music first.\n\n"
-            "Keys: g refresh   q quit\n"))
-   (t
-    (let* ((playlist (my/mpv--playlist-entries state))
-           (idle (plist-get state :idle))
-           (pos (plist-get state :playlist-pos))
-           (count (length playlist)))
-      (if (<= count 0)
-          (concat "mpv playlist — empty\n"
-                  "----------------------------------------\n"
-                  "Nothing is queued.  Press r for a station, z for random songs, "
-                  "or a for a NAS album in the *mpv* panel.\n\n"
-                  "Keys: g refresh   q quit\n")
-        (let ((lines nil))
-          (dotimes (i count)
-            (let* ((entry (nth i playlist))
-                   (label (my/mpv--playlist-entry-label entry))
-                   (current (and (not idle) (eql i pos)))
-                   (line (format "%s %3d. %s"
-                                 (if current "▶" " ") (1+ i) label)))
-              (setq line (if current
-                             (propertize line 'face 'highlight
-                                         'my/mpv-playlist-index i)
-                           (propertize line 'my/mpv-playlist-index i)))
-              (push line lines)))
-          (concat
-           (format "mpv playlist — %s\n"
-                   (if idle "stopped"
-                     (format "%d / %d" (1+ (or pos 0)) count)))
-           "----------------------------------------\n"
-           (when (not idle)
-             (format "Now: %s\n" (or (my/mpv--state-title state) "?")))
-           (when (and (not idle) (> count 1))
-             (my/mpv--panel-upnext state))
-           "----------------------------------------\n"
-           (mapconcat #'identity (nreverse lines) "\n")
-           "\n\n"
-           "Keys: RET play entry   SPC play/pause   n next   p previous   "
-           "x stop   e repeat   g refresh   q quit\n")))))))
-
-(defun my/mpv--playlist-redraw ()
-  "Redraw the mpv playlist buffer if it exists and is in `my/mpv-playlist-mode'."
-  (when-let* ((buf (get-buffer my/mpv-playlist-buffer-name)))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (when (derived-mode-p 'my/mpv-playlist-mode)
-          (let ((inhibit-read-only t)
-                (pos (point))
-                (state (and (my/mpv--running-p) (my/mpv--state))))
-            (erase-buffer)
-            (insert (my/mpv--playlist-content state))
-            (goto-char (min pos (point-max)))))))))
-
-(defun my/mpv--playlist-tick ()
-  "Refresh the mpv playlist buffer if it is visible in a window.
-Skip the refresh while another IPC request is waiting for a reply."
-  (unless my/mpv--ipc-busy
-    (let ((my/mpv--ipc-busy t))
-      (when-let* ((buf (get-buffer my/mpv-playlist-buffer-name)))
-        (when (and (buffer-live-p buf)
-                   (get-buffer-window buf t))
-          (my/mpv--playlist-redraw))))))
-
-(defun my/mpv--playlist-ensure-timer ()
-  "Ensure the mpv playlist refresh timer is running."
-  (unless (timerp my/mpv--playlist-timer)
-    (setq my/mpv--playlist-timer
-          (run-at-time 1 1 #'my/mpv--playlist-tick))))
-
-(defun my/mpv--playlist-cancel-timer ()
-  "Cancel the mpv playlist refresh timer."
-  (when (timerp my/mpv--playlist-timer)
-    (cancel-timer my/mpv--playlist-timer))
-  (setq my/mpv--playlist-timer nil))
-
 (defun my/mpv--panel-redraw ()
-  "Redraw the mpv panel and playlist buffers if they exist."
+  "Redraw the mpv panel buffer if it exists and is in `my/mpv-panel-mode'."
   (when-let* ((buf (get-buffer my/mpv-panel-buffer-name)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
@@ -4494,8 +4574,7 @@ Skip the refresh while another IPC request is waiting for a reply."
                 (state (and (my/mpv--running-p) (my/mpv--state))))
             (erase-buffer)
             (insert (my/mpv--panel-content state))
-            (goto-char (min pos (point-max))))))))
-  (my/mpv--playlist-redraw))
+            (goto-char (min pos (point-max)))))))))
 
 (defun my/mpv--panel-tick ()
   "Refresh the mpv panel if it is visible in a window.
@@ -4962,6 +5041,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
 (defvar my/mpv-panel-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "SPC") #'my/mpv-toggle-pause)
+    (define-key map (kbd "RET") #'my/mpv-play-playlist-entry)
     (define-key map (kbd "n") #'my/mpv-next)
     (define-key map (kbd "p") #'my/mpv-prev)
     (define-key map (kbd "x") #'my/mpv-stop)
@@ -4982,7 +5062,9 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "z") #'my/mpv-play-random)
     (define-key map (kbd "d") #'my/mpv-play-directory)
     (define-key map (kbd "L") #'my/mpv-refresh-library)
-    (define-key map (kbd "l") #'my/mpv-playlist)
+    (define-key map (kbd "s") #'my/mpv-status)
+    (define-key map (kbd "w") #'my/mpv-panel)
+    (define-key map (kbd "?") #'my/mpv-menu)
     (define-key map (kbd "g") #'my/mpv-panel-refresh)
     (define-key map (kbd "q") #'quit-window)
     map)
@@ -5042,45 +5124,10 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       (my/mpv--panel-redraw)
       (message "mpv ▶ %s" label))))
 
-(defvar my/mpv-playlist-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "RET") #'my/mpv-play-playlist-entry)
-    (define-key map (kbd "SPC") #'my/mpv-toggle-pause)
-    (define-key map (kbd "n") #'my/mpv-next)
-    (define-key map (kbd "p") #'my/mpv-prev)
-    (define-key map (kbd "x") #'my/mpv-stop)
-    (define-key map (kbd "e") #'my/mpv-cycle-repeat)
-    (define-key map (kbd "g") #'my/mpv-playlist-refresh)
-    (define-key map (kbd "q") #'quit-window)
-    map)
-  "Keymap for `my/mpv-playlist-mode'.")
-
-(define-derived-mode my/mpv-playlist-mode special-mode "mpv-playlist"
-  "Major mode for the mpv playlist buffer.
-\\{my/mpv-playlist-mode-map}"
-  (setq-local revert-buffer-function
-              (lambda (_ignore-auto _noconfirm) (my/mpv-playlist-refresh)))
-  (add-hook 'kill-buffer-hook #'my/mpv--playlist-cancel-timer nil t))
-
-(defun my/mpv-playlist-refresh ()
-  "Refresh the mpv playlist buffer."
-  (interactive)
-  (my/mpv--playlist-redraw))
-
 (defun my/mpv-playlist ()
-  "Open or focus the mpv playlist buffer."
+  "Open or focus the mpv panel, where the playlist is shown."
   (interactive)
-  (let ((buf (get-buffer-create my/mpv-playlist-buffer-name)))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'my/mpv-playlist-mode)
-        (my/mpv-playlist-mode))
-      (my/mpv--playlist-ensure-timer)
-      (let ((inhibit-read-only t)
-            (state (and (my/mpv--running-p) (my/mpv--state))))
-        (erase-buffer)
-        (insert (my/mpv--playlist-content state))
-        (goto-char (point-min))))
-    (pop-to-buffer buf)))
+  (my/mpv-panel))
 
 (unless noninteractive
   (require 'transient)
@@ -5112,7 +5159,6 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       ("d" "play directory…" my/mpv-play-directory)]
      ["Panel"
       ("w" "open player panel" my/mpv-panel)
-      ("l" "show playlist" my/mpv-playlist)
       ("s" "show status" my/mpv-status)
       ("L" "rescan NAS library" my/mpv-refresh-library)]])
 

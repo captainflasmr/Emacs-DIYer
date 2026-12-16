@@ -12,6 +12,38 @@ This document contains the release notes for Emacs-enhanced
 
 ** <2026-12-16>
 
+Open mpv transient menu from the panel
+
+- Pressing =?= in the =*mpv*= panel now opens =my/mpv-menu=; the panel help text lists the =?= shortcut.
+
+** <2026-12-16>
+
+Mirror transient shortcuts in the mpv panel
+
+- Added the missing =s= (show status) and =w= (open player panel) bindings to =my/mpv-panel-mode-map= so every single-key action from =my/mpv-menu= works directly in the =*mpv*= panel; updated the panel key help.
+
+** <2026-12-16>
+
+Merge playlist into the mpv panel
+
+- The =*mpv*= panel now shows the now-playing block with cover art above the full playlist; the current entry is highlighted and =RET= plays the entry at point.
+- Removed the separate =*mpv-playlist*= buffer, playlist mode/keymap/timer, =Up next= preview (=my/mpv-upnext-count=), and =l= binding; =my/mpv-playlist= now opens the panel.
+
+** <2026-12-16>
+
+Simplify mpv playlist buffer
+
+- The =*mpv-playlist*= buffer now shows only the full queue list with the current entry highlighted; removed the header, cover image, =Now= line, and =Up next= summary (these remain in the =*mpv*= panel).
+
+** <2026-12-16>
+
+Show cover art in the mpv interface
+
+- Local NAS tracks now show album/song art in the =*mpv*= panel and =*mpv-playlist*= buffer.
+- Embedded artwork is extracted with =exiftool= (falling back to =ffmpeg=), then a nearby =cover/folder/front/album= image is used if needed; thumbnails are generated with =magick=/=convert= and cached under =my/mpv-cover-cache-dir= at =my/mpv-cover-size= pixels. Requires graphical Emacs; radio streams have no local artwork.
+
+** <2026-12-16>
+
 Add repeat mode to mpv interface
 
 - Added =my/mpv-cycle-repeat= (=e= in =my/mpv-menu=, the =*mpv*= panel, and the =*mpv-playlist*= buffer) cycling repeat through off, all (playlist), and one (current track); the current mode is shown in the panel and status line.
