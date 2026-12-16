@@ -23,6 +23,22 @@ Used in concert with https://github.com/captainflasmr/Emacs-vanilla
 
 * Whats New
 
+** <2026-12-16>
+
+Playlist visibility: the =*mpv*= panel now shows an =Up next= block for
+queued tracks (controlled by =my/mpv-upnext-count=, default 5), and =l=
+opens the full =*mpv-playlist*= buffer (=my/mpv-playlist=) listing the
+whole queue, marking the current entry, and letting =RET= jump to an
+entry; =SPC=, =n=, =p=, =x=, and =g= work there too.
+
+** <2026-12-16>
+
+Added =my/mpv-play-random= (=z= in the mpv menu and panel): picks a
+random selection of tracks from the whole NAS library and plays them
+shuffled.  The default mix size is =my/mpv-random-count= (100 tracks);
+=my/mpv-play-random= prompts for a count with a prefix argument, and a
+numeric prefix uses that number directly.
+
 ** <2026-12-15>
 
 Added an mpv music player interface on =C-c x= (=my/mpv-menu=), with a
@@ -4756,8 +4772,13 @@ radio-browser.info on demand.  The NAS collection defaults to
 =~/nas/Music/MyMusicLibrary= (=my/mpv-library-dir=); albums are the direct
 subdirectories containing audio files, and =C-u= before an album or
 directory command shuffles playback.  =c= plays every Christmas-titled track
-from the library shuffled, and =L= rescans the library cache.  Status is
-also available from =my/mpv-status= (=s= in the menu).
+from the library shuffled, =z= plays a random mix of tracks from across the
+library (=my/mpv-random-count= tracks by default, or a prompted count with
+=C-u=), and =L= rescans the library cache.  The panel lists the upcoming
+tracks for multi-track queues (=my/mpv-upnext-count=, default 5), and =l=
+opens the full =*mpv-playlist*= buffer (=my/mpv-playlist=) where =RET= plays
+the entry at point.  Status is also available from =my/mpv-status= (=s= in
+the menu).
 
 #+begin_src elisp
 ;;
@@ -4799,6 +4820,16 @@ also available from =my/mpv-status= (=s= in the menu).
 
 (defcustom my/mpv-volume-step 5
   "Percentage step used by `my/mpv-volume-up' and `my/mpv-volume-down'."
+  :type 'integer
+  :group 'convenience)
+
+(defcustom my/mpv-random-count 100
+  "Default number of tracks picked by `my/mpv-play-random'."
+  :type 'integer
+  :group 'convenience)
+
+(defcustom my/mpv-upnext-count 5
+  "Number of upcoming tracks shown in the mpv panel."
   :type 'integer
   :group 'convenience)
 
@@ -4850,8 +4881,14 @@ Each entry is a list of NAME, STREAM-URL and CATEGORY."
 (defvar my/mpv-panel-buffer-name "*mpv*"
   "Buffer name of the mpv control panel.")
 
+(defvar my/mpv-playlist-buffer-name "*mpv-playlist*"
+  "Buffer name of the mpv playlist view.")
+
 (defvar-local my/mpv--panel-timer nil
   "Refresh timer for the mpv control panel.")
+
+(defvar-local my/mpv--playlist-timer nil
+  "Refresh timer for the mpv playlist view.")
 
 (defvar my/mpv--ipc-busy nil
   "Non-nil while Emacs is waiting for an mpv IPC reply.")
@@ -5038,7 +5075,8 @@ Wait at most TIMEOUT seconds for a reply."
         :volume (my/mpv--get "volume")
         :mute (my/mpv--get "mute")
         :playlist-pos (my/mpv--get "playlist-pos")
-        :playlist-count (my/mpv--get "playlist-count")))
+        :playlist-count (my/mpv--get "playlist-count")
+        :playlist (my/mpv--get "playlist")))
 
 (defun my/mpv--url-p (string)
   "Return non-nil when STRING looks like a URL."
@@ -5074,15 +5112,71 @@ Wait at most TIMEOUT seconds for a reply."
          (filled (/ (+ pct 5) 10)))
     (format "[%s%s]" (make-string filled ?#) (make-string (- 10 filled) ?-))))
 
+(defun my/mpv--truncate-string (string width)
+  "Truncate STRING to at most WIDTH characters with an ellipsis."
+  (if (and (stringp string) (> width 0) (> (length string) width))
+      (concat (substring string 0 (1- width)) "…")
+    string))
+
+(defun my/mpv--playlist-entries (state)
+  "Return the playlist entries list stored in STATE."
+  (let ((playlist (plist-get state :playlist)))
+    (cond ((listp playlist) playlist)
+          ((vectorp playlist) (append playlist nil))
+          (t nil))))
+
+(defun my/mpv--playlist-entry-label (entry)
+  "Return a display label for playlist ENTRY."
+  (let* ((filename (and (hash-table-p entry) (gethash "filename" entry)))
+         (title (and (hash-table-p entry) (gethash "title" entry))))
+    (cond
+     ((and (stringp title) (not (string-empty-p title))) title)
+     ((and (stringp filename) (not (string-empty-p filename)))
+      (if (my/mpv--url-p filename)
+          filename
+        (let* ((path (expand-file-name filename))
+               (root (file-name-as-directory
+                      (expand-file-name my/mpv-library-dir)))
+               (rel (if (string-prefix-p root path)
+                        (file-relative-name path root)
+                      (file-name-nondirectory path))))
+          (replace-regexp-in-string
+           "_" " " (file-name-sans-extension rel)))))
+     (t "?"))))
+
+(defun my/mpv--panel-upnext (state)
+  "Return the \"Up next\" panel block for STATE's playlist."
+  (let* ((playlist (my/mpv--playlist-entries state))
+         (pos (plist-get state :playlist-pos))
+         (count (length playlist)))
+    (if (or (not (integerp pos)) (<= count 0) (> pos (1- count)))
+        "Up next: —\n"
+      (let* ((remaining (max 0 (- count pos 1)))
+             (limit (min (max 1 my/mpv-upnext-count) remaining))
+             (lines nil))
+        (if (<= remaining 0)
+            "Up next: end of playlist\n"
+          (dotimes (i limit)
+            (let* ((idx (+ pos i 1))
+                   (entry (nth idx playlist))
+                   (label (my/mpv--truncate-string
+                           (my/mpv--playlist-entry-label entry) 68)))
+              (push (format "  %3d. %s" (1+ idx) label) lines)))
+          (when (> remaining limit)
+            (push (format "       … and %d more" (- remaining limit)) lines))
+          (concat "Up next:\n"
+                  (mapconcat #'identity (nreverse lines) "\n")
+                  "\n"))))))
+
 (defun my/mpv--panel-help ()
   "Return the key help text shown at the bottom of the mpv panel."
   (concat
    "Keys\n"
    "  SPC play/pause   n next   p previous   x stop   f/b seek +/-10s\n"
-   "  + / - volume     m mute   g refresh panel\n"
+   "  + / - volume     m mute   g refresh panel   l playlist\n"
    "  r station…       R search Radio Browser…   u URL…\n"
-   "  a NAS album…     A shuffle album…          t NAS track…\n"
-   "  c Christmas      d directory…              o local file…\n"
+   "  z random songs   a NAS album…     A shuffle album…  t NAS track…\n"
+   "  c Christmas      d directory…     o local file…\n"
    "  L refresh library  q quit panel\n"))
 
 (defun my/mpv--panel-content (state)
@@ -5091,7 +5185,7 @@ Wait at most TIMEOUT seconds for a reply."
       (concat "mpv — not running\n"
               "----------------------------------------\n"
               "Press r for a radio station, a for a NAS album, "
-              "or c for Christmas music.\n\n"
+              "z for random songs, or c for Christmas music.\n\n"
               (my/mpv--panel-help))
     (let* ((idle (plist-get state :idle))
            (paused (plist-get state :pause))
@@ -5123,11 +5217,94 @@ Wait at most TIMEOUT seconds for a reply."
                (if mute "  [muted]" ""))
        (when (and (not idle) pl-count (> pl-count 0))
          (format "Queue:  %d / %d\n" (1+ (or pl-pos 0)) pl-count))
+       (when (and (not idle) pl-count (> pl-count 1))
+         (my/mpv--panel-upnext state))
        "\n"
        (my/mpv--panel-help)))))
 
+(defun my/mpv--playlist-content (state)
+  "Return the mpv playlist buffer text for STATE."
+  (cond
+   ((not state)
+    (concat "mpv playlist — not running\n"
+            "----------------------------------------\n"
+            "Play a station or some NAS music first.\n\n"
+            "Keys: g refresh   q quit\n"))
+   (t
+    (let* ((playlist (my/mpv--playlist-entries state))
+           (idle (plist-get state :idle))
+           (pos (plist-get state :playlist-pos))
+           (count (length playlist)))
+      (if (<= count 0)
+          (concat "mpv playlist — empty\n"
+                  "----------------------------------------\n"
+                  "Nothing is queued.  Press r for a station, z for random songs, "
+                  "or a for a NAS album in the *mpv* panel.\n\n"
+                  "Keys: g refresh   q quit\n")
+        (let ((lines nil))
+          (dotimes (i count)
+            (let* ((entry (nth i playlist))
+                   (label (my/mpv--playlist-entry-label entry))
+                   (current (and (not idle) (eql i pos)))
+                   (line (format "%s %3d. %s"
+                                 (if current "▶" " ") (1+ i) label)))
+              (setq line (if current
+                             (propertize line 'face 'highlight
+                                         'my/mpv-playlist-index i)
+                           (propertize line 'my/mpv-playlist-index i)))
+              (push line lines)))
+          (concat
+           (format "mpv playlist — %s\n"
+                   (if idle "stopped"
+                     (format "%d / %d" (1+ (or pos 0)) count)))
+           "----------------------------------------\n"
+           (when (not idle)
+             (format "Now: %s\n" (or (my/mpv--state-title state) "?")))
+           (when (and (not idle) (> count 1))
+             (my/mpv--panel-upnext state))
+           "----------------------------------------\n"
+           (mapconcat #'identity (nreverse lines) "\n")
+           "\n\n"
+           "Keys: RET play entry   SPC play/pause   n next   p previous   "
+           "x stop   g refresh   q quit\n")))))))
+
+(defun my/mpv--playlist-redraw ()
+  "Redraw the mpv playlist buffer if it exists and is in `my/mpv-playlist-mode'."
+  (when-let* ((buf (get-buffer my/mpv-playlist-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'my/mpv-playlist-mode)
+          (let ((inhibit-read-only t)
+                (pos (point))
+                (state (and (my/mpv--running-p) (my/mpv--state))))
+            (erase-buffer)
+            (insert (my/mpv--playlist-content state))
+            (goto-char (min pos (point-max)))))))))
+
+(defun my/mpv--playlist-tick ()
+  "Refresh the mpv playlist buffer if it is visible in a window.
+Skip the refresh while another IPC request is waiting for a reply."
+  (unless my/mpv--ipc-busy
+    (let ((my/mpv--ipc-busy t))
+      (when-let* ((buf (get-buffer my/mpv-playlist-buffer-name)))
+        (when (and (buffer-live-p buf)
+                   (get-buffer-window buf t))
+          (my/mpv--playlist-redraw))))))
+
+(defun my/mpv--playlist-ensure-timer ()
+  "Ensure the mpv playlist refresh timer is running."
+  (unless (timerp my/mpv--playlist-timer)
+    (setq my/mpv--playlist-timer
+          (run-at-time 1 1 #'my/mpv--playlist-tick))))
+
+(defun my/mpv--playlist-cancel-timer ()
+  "Cancel the mpv playlist refresh timer."
+  (when (timerp my/mpv--playlist-timer)
+    (cancel-timer my/mpv--playlist-timer))
+  (setq my/mpv--playlist-timer nil))
+
 (defun my/mpv--panel-redraw ()
-  "Redraw the mpv panel buffer if it exists and is in `my/mpv-panel-mode'."
+  "Redraw the mpv panel and playlist buffers if they exist."
   (when-let* ((buf (get-buffer my/mpv-panel-buffer-name)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
@@ -5137,7 +5314,8 @@ Wait at most TIMEOUT seconds for a reply."
                 (state (and (my/mpv--running-p) (my/mpv--state))))
             (erase-buffer)
             (insert (my/mpv--panel-content state))
-            (goto-char (min pos (point-max)))))))))
+            (goto-char (min pos (point-max))))))))
+  (my/mpv--playlist-redraw))
 
 (defun my/mpv--panel-tick ()
   "Refresh the mpv panel if it is visible in a window.
@@ -5394,6 +5572,41 @@ With a prefix argument SHUFFLE the album's tracks are shuffled."
     (my/mpv--play-items tracks t
                         (format "Christmas (%d tracks)" (length tracks)))))
 
+(defun my/mpv--random-tracks (count)
+  "Return COUNT distinct tracks chosen randomly from the NAS library."
+  (let* ((tracks (my/mpv--library-tracks))
+         (total (length tracks)))
+    (when (<= total 0)
+      (user-error "No tracks found in %s" my/mpv-library-dir))
+    (let ((vec (vconcat tracks))
+          (n (min count total)))
+      (dotimes (i n)
+        (let* ((j (+ i (random (- total i))))
+               (tmp (aref vec i)))
+          (aset vec i (aref vec j))
+          (aset vec j tmp)))
+      (let (chosen)
+        (dotimes (i n)
+          (push (aref vec i) chosen))
+        (nreverse chosen)))))
+
+(defun my/mpv-play-random (&optional count)
+  "Play COUNT random tracks from the NAS music library, shuffled.
+COUNT defaults to `my/mpv-random-count'.  With a prefix argument,
+prompt for the number of tracks; a numeric prefix uses that number."
+  (interactive "P")
+  (let ((n (cond ((integerp count) count)
+                 (count (read-number "Number of random tracks: "
+                                     my/mpv-random-count))
+                 (t my/mpv-random-count))))
+    (when (<= n 0)
+      (user-error "Number of tracks must be positive"))
+    (let ((tracks (my/mpv--random-tracks n)))
+      (unless tracks
+        (user-error "No tracks found in %s" my/mpv-library-dir))
+      (my/mpv--play-items tracks t
+                          (format "Random mix (%d tracks)" (length tracks))))))
+
 (defun my/mpv-play-directory (directory &optional shuffle)
   "Play all audio files under DIRECTORY.
 With a prefix argument SHUFFLE the tracks are shuffled."
@@ -5570,9 +5783,11 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       (lambda () (interactive) (my/mpv-play-nas-album '(4))))
     (define-key map (kbd "t") #'my/mpv-play-nas-track)
     (define-key map (kbd "c") #'my/mpv-play-christmas)
+    (define-key map (kbd "z") #'my/mpv-play-random)
     (define-key map (kbd "d") #'my/mpv-play-directory)
     (define-key map (kbd "o") #'my/mpv-play-file)
     (define-key map (kbd "L") #'my/mpv-refresh-library)
+    (define-key map (kbd "l") #'my/mpv-playlist)
     (define-key map (kbd "g") #'my/mpv-panel-refresh)
     (define-key map (kbd "q") #'quit-window)
     map)
@@ -5605,6 +5820,72 @@ With a prefix argument SHUFFLE the tracks are shuffled."
         (goto-char (point-min))))
     (pop-to-buffer buf)))
 
+(defun my/mpv--playlist-index-at-point ()
+  "Return the zero-based playlist index at point, or nil."
+  (or (get-text-property (point) 'my/mpv-playlist-index)
+      (get-text-property (line-beginning-position) 'my/mpv-playlist-index)))
+
+(defun my/mpv-play-playlist-entry (&optional index)
+  "Play the playlist entry at point, or the zero-based INDEX."
+  (interactive)
+  (my/mpv--require-running)
+  (let ((idx (or index (my/mpv--playlist-index-at-point))))
+    (unless (integerp idx)
+      (user-error "No playlist entry at point"))
+    (let* ((pos (my/mpv--get "playlist-pos"))
+           (same (and (integerp pos) (eql pos idx)))
+           (entries (my/mpv--playlist-entries
+                     (list :playlist (my/mpv--get "playlist"))))
+           (entry (nth idx entries))
+           (label (if entry
+                      (my/mpv--playlist-entry-label entry)
+                    (format "entry %d" (1+ idx)))))
+      (my/mpv--command "set_property" "pause" (my/mpv--bool nil))
+      (unless same
+        (my/mpv--command "set_property" "playlist-pos" idx)
+        (setq my/mpv--last-label label))
+      (my/mpv--panel-redraw)
+      (message "mpv ▶ %s" label))))
+
+(defvar my/mpv-playlist-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'my/mpv-play-playlist-entry)
+    (define-key map (kbd "SPC") #'my/mpv-toggle-pause)
+    (define-key map (kbd "n") #'my/mpv-next)
+    (define-key map (kbd "p") #'my/mpv-prev)
+    (define-key map (kbd "x") #'my/mpv-stop)
+    (define-key map (kbd "g") #'my/mpv-playlist-refresh)
+    (define-key map (kbd "q") #'quit-window)
+    map)
+  "Keymap for `my/mpv-playlist-mode'.")
+
+(define-derived-mode my/mpv-playlist-mode special-mode "mpv-playlist"
+  "Major mode for the mpv playlist buffer.
+\\{my/mpv-playlist-mode-map}"
+  (setq-local revert-buffer-function
+              (lambda (_ignore-auto _noconfirm) (my/mpv-playlist-refresh)))
+  (add-hook 'kill-buffer-hook #'my/mpv--playlist-cancel-timer nil t))
+
+(defun my/mpv-playlist-refresh ()
+  "Refresh the mpv playlist buffer."
+  (interactive)
+  (my/mpv--playlist-redraw))
+
+(defun my/mpv-playlist ()
+  "Open or focus the mpv playlist buffer."
+  (interactive)
+  (let ((buf (get-buffer-create my/mpv-playlist-buffer-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'my/mpv-playlist-mode)
+        (my/mpv-playlist-mode))
+      (my/mpv--playlist-ensure-timer)
+      (let ((inhibit-read-only t)
+            (state (and (my/mpv--running-p) (my/mpv--state))))
+        (erase-buffer)
+        (insert (my/mpv--playlist-content state))
+        (goto-char (point-min))))
+    (pop-to-buffer buf)))
+
 (unless noninteractive
   (require 'transient)
 
@@ -5630,10 +5911,12 @@ With a prefix argument SHUFFLE the tracks are shuffled."
        (lambda () (interactive) (my/mpv-play-nas-album '(4))))
       ("t" "play track…" my/mpv-play-nas-track)
       ("c" "play Christmas music" my/mpv-play-christmas)
+      ("z" "play random songs" my/mpv-play-random)
       ("d" "play directory…" my/mpv-play-directory)
       ("o" "play local file…" my/mpv-play-file)]
      ["Panel"
       ("w" "open player panel" my/mpv-panel)
+      ("l" "show playlist" my/mpv-playlist)
       ("s" "show status" my/mpv-status)
       ("L" "rescan NAS library" my/mpv-refresh-library)]])
 

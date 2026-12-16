@@ -10,6 +10,19 @@ This document contains the release notes for Emacs-enhanced
 
 * Versions
 
+** <2026-12-16>
+
+Show playlist and upcoming tracks
+
+- The =*mpv*= panel now shows an =Up next= preview of the next few queued tracks (=my/mpv-upnext-count=, default 5), with the current position in the queue.
+- Added =my/mpv-playlist= (=l= in =my/mpv-menu= and the =*mpv*= panel): opens the live =*mpv-playlist*= buffer listing the full queue, highlighting the current entry, and letting =RET= play the entry at point, with =SPC=, =n=, =p=, =x= and =g= controls.
+
+** <2026-12-16>
+
+Add random NAS song playback
+
+- Added =my/mpv-play-random= (=z= in =my/mpv-menu= and the =*mpv*= panel) to play a shuffled random mix from the whole NAS music library, defaulting to =my/mpv-random-count= (100) tracks; a prefix argument prompts for the count (a numeric prefix uses it directly).
+
 ** <2026-12-15>
 
 Add an mpv music player interface
