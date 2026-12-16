@@ -25,6 +25,16 @@ Used in concert with https://github.com/captainflasmr/Emacs-vanilla
 
 ** <2026-12-16>
 
+Removed the =Keys= help block from the =*mpv*= panel now that =?= opens the
+=my/mpv-menu= transient.
+
+** <2026-12-16>
+
+Changed the open-player-panel shortcut from =w= to =l= in =my/mpv-menu= and
+the =*mpv*= panel.
+
+** <2026-12-16>
+
 Pressing =?= in the =*mpv*= panel now opens the =my/mpv-menu= transient.
 
 ** <2026-12-16>
@@ -4805,7 +4815,7 @@ its JSON IPC Unix socket, so no extra Emacs packages are needed beyond
 built-in =transient=, =json= and =url=.
 
 =C-c x= opens =my/mpv-menu=, a transient with playback controls, curated
-stations, Radio Browser search, and NAS collection commands.  =w= in the
+stations, Radio Browser search, and NAS collection commands.  =l= in the
 menu opens the live =*mpv*= control panel, which refreshes once a second
 while visible.  Stations are editable through =my/mpv-stations= (each entry
 is name, URL and category); =R= in the menu or panel searches
@@ -4819,7 +4829,7 @@ library (=my/mpv-random-count= tracks by default, or a prompted count with
 now-playing block with cover art above the full playlist; the current entry
 is highlighted and =RET= plays the entry at point.  Every single-key action
 from =my/mpv-menu= is also bound directly in the panel, and =?= in the panel
-opens the transient menu.  =e= cycles repeat mode
+opens the transient menu instead of showing a key-help block.  =e= cycles repeat mode
 through off, all (repeat the playlist), and one (repeat the current track);
 the current mode is shown in the panel.  Local NAS tracks show their cover
 art in the panel, extracted from embedded tags or a nearby cover image and
@@ -5384,26 +5394,13 @@ Return non-nil when artwork was written."
         (push line lines)))
     (nreverse lines)))
 
-(defun my/mpv--panel-help ()
-  "Return the key help text shown at the bottom of the mpv panel."
-  (concat
-   "Keys\n"
-   "  SPC play/pause   n next   p previous   x stop   e repeat\n"
-   "  RET play entry   f/b seek +/-10s  + / - volume   m mute\n"
-   "  g refresh panel  s show status   w open panel   ? menu\n"
-   "  r station…       R search Radio Browser…   u URL…\n"
-   "  z random songs   a NAS album…     A shuffle album…  t NAS track…\n"
-   "  c Christmas      d directory…\n"
-   "  L refresh library  q quit panel\n"))
-
 (defun my/mpv--panel-content (state)
   "Return the mpv panel text for STATE, or a not-running notice."
   (if (not state)
       (concat "mpv — not running\n"
               "----------------------------------------\n"
               "Press r for a radio station, a for a NAS album, "
-              "z for random songs, or c for Christmas music.\n\n"
-              (my/mpv--panel-help))
+              "z for random songs, or c for Christmas music.\n")
     (let* ((idle (plist-get state :idle))
            (paused (plist-get state :pause))
            (status (cond (idle "Stopped") (paused "Paused") (t "Playing")))
@@ -5446,9 +5443,7 @@ Return non-nil when artwork was written."
        (when playlist-lines
          (concat "\n"
                  (mapconcat #'identity playlist-lines "\n")
-                 "\n"))
-       "\n"
-       (my/mpv--panel-help)))))
+                 "\n"))))))
 
 (defun my/mpv--panel-redraw ()
   "Redraw the mpv panel buffer if it exists and is in `my/mpv-panel-mode'."
@@ -5950,7 +5945,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "d") #'my/mpv-play-directory)
     (define-key map (kbd "L") #'my/mpv-refresh-library)
     (define-key map (kbd "s") #'my/mpv-status)
-    (define-key map (kbd "w") #'my/mpv-panel)
+    (define-key map (kbd "l") #'my/mpv-panel)
     (define-key map (kbd "?") #'my/mpv-menu)
     (define-key map (kbd "g") #'my/mpv-panel-refresh)
     (define-key map (kbd "q") #'quit-window)
@@ -6045,7 +6040,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       ("z" "play random songs" my/mpv-play-random)
       ("d" "play directory…" my/mpv-play-directory)]
      ["Panel"
-      ("w" "open player panel" my/mpv-panel)
+      ("l" "open player panel" my/mpv-panel)
       ("s" "show status" my/mpv-status)
       ("L" "rescan NAS library" my/mpv-refresh-library)]])
 

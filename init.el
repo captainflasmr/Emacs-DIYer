@@ -4497,26 +4497,13 @@ Return non-nil when artwork was written."
         (push line lines)))
     (nreverse lines)))
 
-(defun my/mpv--panel-help ()
-  "Return the key help text shown at the bottom of the mpv panel."
-  (concat
-   "Keys\n"
-   "  SPC play/pause   n next   p previous   x stop   e repeat\n"
-   "  RET play entry   f/b seek +/-10s  + / - volume   m mute\n"
-   "  g refresh panel  s show status   w open panel   ? menu\n"
-   "  r station…       R search Radio Browser…   u URL…\n"
-   "  z random songs   a NAS album…     A shuffle album…  t NAS track…\n"
-   "  c Christmas      d directory…\n"
-   "  L refresh library  q quit panel\n"))
-
 (defun my/mpv--panel-content (state)
   "Return the mpv panel text for STATE, or a not-running notice."
   (if (not state)
       (concat "mpv — not running\n"
               "----------------------------------------\n"
               "Press r for a radio station, a for a NAS album, "
-              "z for random songs, or c for Christmas music.\n\n"
-              (my/mpv--panel-help))
+              "z for random songs, or c for Christmas music.\n")
     (let* ((idle (plist-get state :idle))
            (paused (plist-get state :pause))
            (status (cond (idle "Stopped") (paused "Paused") (t "Playing")))
@@ -4559,9 +4546,7 @@ Return non-nil when artwork was written."
        (when playlist-lines
          (concat "\n"
                  (mapconcat #'identity playlist-lines "\n")
-                 "\n"))
-       "\n"
-       (my/mpv--panel-help)))))
+                 "\n"))))))
 
 (defun my/mpv--panel-redraw ()
   "Redraw the mpv panel buffer if it exists and is in `my/mpv-panel-mode'."
@@ -5063,7 +5048,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "d") #'my/mpv-play-directory)
     (define-key map (kbd "L") #'my/mpv-refresh-library)
     (define-key map (kbd "s") #'my/mpv-status)
-    (define-key map (kbd "w") #'my/mpv-panel)
+    (define-key map (kbd "l") #'my/mpv-panel)
     (define-key map (kbd "?") #'my/mpv-menu)
     (define-key map (kbd "g") #'my/mpv-panel-refresh)
     (define-key map (kbd "q") #'quit-window)
@@ -5158,7 +5143,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       ("z" "play random songs" my/mpv-play-random)
       ("d" "play directory…" my/mpv-play-directory)]
      ["Panel"
-      ("w" "open player panel" my/mpv-panel)
+      ("l" "open player panel" my/mpv-panel)
       ("s" "show status" my/mpv-status)
       ("L" "rescan NAS library" my/mpv-refresh-library)]])
 

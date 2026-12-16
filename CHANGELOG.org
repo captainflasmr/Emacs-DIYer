@@ -12,6 +12,18 @@ This document contains the release notes for Emacs-enhanced
 
 ** <2026-12-16>
 
+Remove key help from mpv panel
+
+- Removed the =Keys= help block and =my/mpv--panel-help= from the =*mpv*= panel; press =?= for the =my/mpv-menu= transient.
+
+** <2026-12-16>
+
+Change open player panel shortcut to l
+
+- Rebound "open player panel" from =w= to =l= in =my/mpv-menu= and =my/mpv-panel-mode-map=.
+
+** <2026-12-16>
+
 Open mpv transient menu from the panel
 
 - Pressing =?= in the =*mpv*= panel now opens =my/mpv-menu=; the panel help text lists the =?= shortcut.
