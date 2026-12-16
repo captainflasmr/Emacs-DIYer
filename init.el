@@ -4235,7 +4235,23 @@ Wait at most TIMEOUT seconds for a reply."
         :mute (my/mpv--get "mute")
         :playlist-pos (my/mpv--get "playlist-pos")
         :playlist-count (my/mpv--get "playlist-count")
-        :playlist (my/mpv--get "playlist")))
+        :playlist (my/mpv--get "playlist")
+        :loop-playlist (my/mpv--get "loop-playlist")
+        :loop-file (my/mpv--get "loop-file")))
+
+(defun my/mpv--repeat-mode (&optional state)
+  "Return the mpv repeat mode: `off', `all', or `one'.
+When STATE is non-nil read the loop properties from STATE."
+  (let ((loop-file (if state
+                       (plist-get state :loop-file)
+                     (my/mpv--get "loop-file")))
+        (loop-playlist (if state
+                           (plist-get state :loop-playlist)
+                         (my/mpv--get "loop-playlist"))))
+    (cond
+     ((or (equal loop-file "inf") (eq loop-file t)) 'one)
+     ((or (equal loop-playlist "inf") (eq loop-playlist t)) 'all)
+     (t 'off))))
 
 (defun my/mpv--url-p (string)
   "Return non-nil when STRING looks like a URL."
@@ -4331,11 +4347,11 @@ Wait at most TIMEOUT seconds for a reply."
   "Return the key help text shown at the bottom of the mpv panel."
   (concat
    "Keys\n"
-   "  SPC play/pause   n next   p previous   x stop   f/b seek +/-10s\n"
-   "  + / - volume     m mute   g refresh panel   l playlist\n"
+   "  SPC play/pause   n next   p previous   x stop   e repeat\n"
+   "  f/b seek +/-10s  + / - volume   m mute   g refresh panel   l playlist\n"
    "  r station…       R search Radio Browser…   u URL…\n"
    "  z random songs   a NAS album…     A shuffle album…  t NAS track…\n"
-   "  c Christmas      d directory…     o local file…\n"
+   "  c Christmas      d directory…\n"
    "  L refresh library  q quit panel\n"))
 
 (defun my/mpv--panel-content (state)
@@ -4374,6 +4390,11 @@ Wait at most TIMEOUT seconds for a reply."
        (format "Volume: %d%%  %s%s\n"
                (round volume) (my/mpv--volume-bar volume)
                (if mute "  [muted]" ""))
+       (format "Repeat: %s\n"
+               (pcase (my/mpv--repeat-mode state)
+                 ('all "all")
+                 ('one "one")
+                 (_ "off")))
        (when (and (not idle) pl-count (> pl-count 0))
          (format "Queue:  %d / %d\n" (1+ (or pl-pos 0)) pl-count))
        (when (and (not idle) pl-count (> pl-count 1))
@@ -4425,7 +4446,7 @@ Wait at most TIMEOUT seconds for a reply."
            (mapconcat #'identity (nreverse lines) "\n")
            "\n\n"
            "Keys: RET play entry   SPC play/pause   n next   p previous   "
-           "x stop   g refresh   q quit\n")))))))
+           "x stop   e repeat   g refresh   q quit\n")))))))
 
 (defun my/mpv--playlist-redraw ()
   "Redraw the mpv playlist buffer if it exists and is in `my/mpv-playlist-mode'."
@@ -4781,19 +4802,6 @@ With a prefix argument SHUFFLE the tracks are shuffled."
                           (file-name-nondirectory
                            (directory-file-name (expand-file-name directory)))))))
 
-(defun my/mpv-play-file (file)
-  "Play a local audio FILE in mpv."
-  (interactive
-   (list (read-file-name "Audio file: "
-                         (file-name-as-directory
-                          (expand-file-name my/mpv-library-dir)))))
-  (let ((path (expand-file-name file)))
-    (unless (file-readable-p path)
-      (user-error "File not readable: %s" path))
-    (my/mpv--play-items (list path) nil
-                        (file-name-sans-extension
-                         (file-name-nondirectory path)))))
-
 (defun my/mpv-refresh-library ()
   "Rescan the NAS music library and report its size."
   (interactive)
@@ -4870,6 +4878,31 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (my/mpv--panel-redraw)
     (message "mpv %s" (if muted "unmuted" "muted"))))
 
+(defun my/mpv-cycle-repeat ()
+  "Cycle mpv repeat mode: off, all (playlist), one (current track)."
+  (interactive)
+  (my/mpv--require-running)
+  (let ((next (pcase (my/mpv--repeat-mode)
+                ('off 'all)
+                ('all 'one)
+                (_ 'off))))
+    (pcase next
+      ('off
+       (my/mpv--command "set_property" "loop-file" "no")
+       (my/mpv--command "set_property" "loop-playlist" "no"))
+      ('all
+       (my/mpv--command "set_property" "loop-file" "no")
+       (my/mpv--command "set_property" "loop-playlist" "inf"))
+      ('one
+       (my/mpv--command "set_property" "loop-playlist" "no")
+       (my/mpv--command "set_property" "loop-file" "inf")))
+    (my/mpv--panel-redraw)
+    (message "mpv repeat: %s"
+             (pcase next
+               ('off "off")
+               ('all "all (playlist)")
+               ('one "one (current track)")))))
+
 (defun my/mpv--seek (delta)
   "Seek mpv playback by DELTA seconds."
   (my/mpv--require-running)
@@ -4912,6 +4945,9 @@ With a prefix argument SHUFFLE the tracks are shuffled."
         (push (format "vol %d%%%s" (round volume) (if mute " muted" "")) parts))
       (when (and (not idle) pl-count (> pl-count 0))
         (push (format "%d/%d" (1+ (or pl-pos 0)) pl-count) parts))
+      (let ((repeat (my/mpv--repeat-mode state)))
+        (unless (eq repeat 'off)
+          (push (format "repeat %s" repeat) parts)))
       (message "mpv %s%s%s"
                (cond (idle "stopped") (paused "paused") (t "playing"))
                (if idle "" (format ": %s"
@@ -4934,6 +4970,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "+") #'my/mpv-volume-up)
     (define-key map (kbd "-") #'my/mpv-volume-down)
     (define-key map (kbd "m") #'my/mpv-toggle-mute)
+    (define-key map (kbd "e") #'my/mpv-cycle-repeat)
     (define-key map (kbd "r") #'my/mpv-play-station)
     (define-key map (kbd "R") #'my/mpv-search-station)
     (define-key map (kbd "u") #'my/mpv-play-url)
@@ -4944,7 +4981,6 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "c") #'my/mpv-play-christmas)
     (define-key map (kbd "z") #'my/mpv-play-random)
     (define-key map (kbd "d") #'my/mpv-play-directory)
-    (define-key map (kbd "o") #'my/mpv-play-file)
     (define-key map (kbd "L") #'my/mpv-refresh-library)
     (define-key map (kbd "l") #'my/mpv-playlist)
     (define-key map (kbd "g") #'my/mpv-panel-refresh)
@@ -5013,6 +5049,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
     (define-key map (kbd "n") #'my/mpv-next)
     (define-key map (kbd "p") #'my/mpv-prev)
     (define-key map (kbd "x") #'my/mpv-stop)
+    (define-key map (kbd "e") #'my/mpv-cycle-repeat)
     (define-key map (kbd "g") #'my/mpv-playlist-refresh)
     (define-key map (kbd "q") #'quit-window)
     map)
@@ -5059,7 +5096,8 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       ("b"   "seek -10s" my/mpv-seek-backward)
       ("+"   "volume up" my/mpv-volume-up)
       ("-"   "volume down" my/mpv-volume-down)
-      ("m"   "mute/unmute" my/mpv-toggle-mute)]
+      ("m"   "mute/unmute" my/mpv-toggle-mute)
+      ("e"   "cycle repeat" my/mpv-cycle-repeat)]
      ["Radio"
       ("r" "play station…" my/mpv-play-station)
       ("R" "search Radio Browser…" my/mpv-search-station)
@@ -5071,8 +5109,7 @@ With a prefix argument SHUFFLE the tracks are shuffled."
       ("t" "play track…" my/mpv-play-nas-track)
       ("c" "play Christmas music" my/mpv-play-christmas)
       ("z" "play random songs" my/mpv-play-random)
-      ("d" "play directory…" my/mpv-play-directory)
-      ("o" "play local file…" my/mpv-play-file)]
+      ("d" "play directory…" my/mpv-play-directory)]
      ["Panel"
       ("w" "open player panel" my/mpv-panel)
       ("l" "show playlist" my/mpv-playlist)
