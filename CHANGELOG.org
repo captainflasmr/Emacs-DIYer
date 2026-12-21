@@ -10,6 +10,15 @@ This document contains the release notes for Emacs-enhanced
 
 * Versions
 
+** <2026-12-21>
+
+Bring back jinx for spell checking
+
+- Replaced the =flyspell= spell-checking configuration with =jinx=, a fast just-in-time spell checker backed by the Enchant library (=en_GB=); =jinx-mode= replaces =flyspell-mode= (including in =thanos/type=), while the flyspell helpers (=my/collect-flyspell-errors= and =my/flyspell-add-word-to-dict=) are kept as the automatic fallback used when jinx or its Enchant module is unavailable.
+- =spelling-menu= on =C-c s= now toggles =jinx-mode= with =s= and lists all misspellings with =jinx-occur= on =l=.
+- Bound =M-1= and =C-.= to =jinx-correct=.
+- The spelling menu now shows the active engine and falls back to the legacy flyspell workflow (collected misspelling list against the local hunspell =en_GB= dictionary) when jinx is unavailable.
+
 ** <2026-12-16>
 
 Remove key help from mpv panel

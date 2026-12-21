@@ -1706,6 +1706,11 @@ universal argument, DIRECTORY and GLOB are prompted for as well."
 
 (add-hook 'next-error-hook 'my-org-reveal-on-next-error)
 
+(setq jinx-languages "en_GB")
+
+;; Legacy engine: the automatic fallback for when jinx or its Enchant
+;; module cannot be used.  hunspell works on Windows from the bundled
+;; binaries in the vanilla profile.
 (setq ispell-local-dictionary "en_GB")
 (setq ispell-program-name "hunspell")
 (setq ispell-alternate-dictionary
@@ -1814,21 +1819,48 @@ universal argument, DIRECTORY and GLOB are prompted for as well."
           (local-set-key (kbd "a") 'my/flyspell-add-word-to-dict)
           (local-set-key (kbd "q") 'quit-window))))))
 
+(defvar my/jinx-status 'unknown
+  "Cached jinx availability: t, nil, or `unknown' before the first check.")
+
+(defun my/jinx-available-p ()
+  "Return non-nil if jinx and its Enchant module can be used.
+Checked once on the first `spelling-menu' invocation and cached.
+When nil, the spelling menu falls back to the legacy flyspell
+workflow with the local hunspell dictionary."
+  (if (eq my/jinx-status 'unknown)
+      (setq my/jinx-status
+            (and (require 'jinx nil t)
+                 (condition-case nil
+                     (progn (jinx--load-module) t)
+                   (error nil))))
+    my/jinx-status))
+
 (defun spelling-menu ()
   "Menu for spelling."
   (interactive)
-  (let ((key (read-key
-              (propertize
-               "------- Spelling [q] Quit: -------
+  (let* ((jinx-p (my/jinx-available-p))
+         (key (read-key
+               (propertize
+                (format "------- Spelling [q] Quit: (%s) -------
 [s] Spelling
 [l] Summary"
-               'face 'minibuffer-prompt))))
+                        (if jinx-p "jinx" "flyspell"))
+                'face 'minibuffer-prompt))))
     (pcase key
-      ;; Spelling
-      (?s (progn
+      ;; Toggle spell checking in this buffer
+      (?s (if jinx-p
+              (call-interactively #'jinx-mode)
             (flyspell-buffer)
             (call-interactively 'flyspell-mode)))
-      (?l (call-interactively 'my/collect-flyspell-errors))
+      ;; List every misspelled word in the buffer
+      (?l (cond
+           ;; jinx: jump list of misspellings
+           ((and jinx-p (bound-and-true-p jinx-mode))
+            (call-interactively #'jinx-occur))
+           (jinx-p
+            (message "Spelling is off; press s to enable it first."))
+           ;; Legacy: collected list against the local dictionary
+           (t (call-interactively 'my/collect-flyspell-errors))))
       ;; Quit
       (?q (message "Quit menu."))
       (?\C-g (message "Quit menu."))
@@ -1836,7 +1868,16 @@ universal argument, DIRECTORY and GLOB are prompted for as well."
       (_ (message "Invalid key: %c" key)))))
 
 (global-set-key (kbd "C-c s") #'spelling-menu)
-(global-set-key (kbd "M-4") #'ispell-word)
+;; Correct the misspelled word before point.  The completion menu
+;; offers numbered suggestions, plus entries to save the word for the
+;; session, in the personal dictionary, or as a file-/directory-local
+;; word (M-x jinx-remove-word undoes a save).
+(global-set-key (kbd "M-1") #'jinx-correct)
+;; Replaces the old C-. auto-correct cycling; M-n / M-p jump
+;; between misspellings from inside the correction prompt.
+(global-set-key (kbd "C-.") #'jinx-correct)
+;; Spell-check everywhere without going through the menu:
+;; (add-hook 'emacs-startup-hook #'global-jinx-mode)
 
 (require 'cl-lib)
 (require 'color)
@@ -2654,8 +2695,6 @@ Picks up extra capf properties via `completion-extra-properties'."
 (setq completion-in-region-function #'my/popup-completion-in-region)
 ;; C-c TAB / C-c <tab> left unbound so Org's org-table-toggle-column-width works
 (define-key my-overrides-mode-map (kbd "C-M-i") #'my/popup-complete)
-(with-eval-after-load 'flyspell
-  (define-key flyspell-mode-map (kbd "C-M-i") nil))
 
 (defun my/eshell-history-capf ()
   "Completion-at-point function for eshell history."
@@ -3500,7 +3539,7 @@ collapsed line instead of opening a fresh dired for the literal parent."
     (with-current-buffer buf
       (erase-buffer)
       (org-mode)
-      (flyspell-mode)
+      (jinx-mode)
       (thanos/type-mode)
       (setq-local header-line-format
                   (format " %s to insert text or %s to cancel."

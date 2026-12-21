@@ -2279,14 +2279,18 @@ universal argument, DIRECTORY and GLOB are prompted for as well."
 (add-hook 'next-error-hook 'my-org-reveal-on-next-error)
 #+end_src
 
-** DONE jinx / powerthesaurus
-CLOSED: [2024-12-20 Fri 09:04]
+** DONE jinx
 
-I think I can probably just use =flyspell-buffer=, and do I really need a thesaurus? Probably not, I can just rely on =dictionary-lookup-definition=.
+Fast just-in-time spell-checker backed by the Enchant library, which uses the hunspell =en_GB= dictionaries already on the system.  Jinx checks only the visible portion of the buffer as I type, so it replaces both =flyspell-mode= and the manual =flyspell-buffer= sweep: there is nothing to wait for and nothing to refresh.  The native module (=jinx-mod.c=) compiles itself automatically the first time Jinx loads.
 
-Solution is the following configuration:
+The legacy flyspell workflow is kept as an automatic fallback.  =my/jinx-available-p= probes the Enchant module once, on the first =spelling-menu= invocation, and if jinx cannot be used -- for example on Windows, where no Enchant DLL is available -- the same menu keys drive the old =flyspell= + hunspell setup instead, including the collected list of misspellings against the local =en_GB= dictionary.  The active engine is shown in the menu prompt.
 
 #+begin_src elisp
+(setq jinx-languages "en_GB")
+
+;; Legacy engine: the automatic fallback for when jinx or its Enchant
+;; module cannot be used.  hunspell works on Windows from the bundled
+;; binaries in the vanilla profile.
 (setq ispell-local-dictionary "en_GB")
 (setq ispell-program-name "hunspell")
 (setq ispell-alternate-dictionary
@@ -2395,21 +2399,48 @@ Solution is the following configuration:
           (local-set-key (kbd "a") 'my/flyspell-add-word-to-dict)
           (local-set-key (kbd "q") 'quit-window))))))
 
+(defvar my/jinx-status 'unknown
+  "Cached jinx availability: t, nil, or `unknown' before the first check.")
+
+(defun my/jinx-available-p ()
+  "Return non-nil if jinx and its Enchant module can be used.
+Checked once on the first `spelling-menu' invocation and cached.
+When nil, the spelling menu falls back to the legacy flyspell
+workflow with the local hunspell dictionary."
+  (if (eq my/jinx-status 'unknown)
+      (setq my/jinx-status
+            (and (require 'jinx nil t)
+                 (condition-case nil
+                     (progn (jinx--load-module) t)
+                   (error nil))))
+    my/jinx-status))
+
 (defun spelling-menu ()
   "Menu for spelling."
   (interactive)
-  (let ((key (read-key
-              (propertize
-               "------- Spelling [q] Quit: -------
+  (let* ((jinx-p (my/jinx-available-p))
+         (key (read-key
+               (propertize
+                (format "------- Spelling [q] Quit: (%s) -------
 [s] Spelling
 [l] Summary"
-               'face 'minibuffer-prompt))))
+                        (if jinx-p "jinx" "flyspell"))
+                'face 'minibuffer-prompt))))
     (pcase key
-      ;; Spelling
-      (?s (progn
+      ;; Toggle spell checking in this buffer
+      (?s (if jinx-p
+              (call-interactively #'jinx-mode)
             (flyspell-buffer)
             (call-interactively 'flyspell-mode)))
-      (?l (call-interactively 'my/collect-flyspell-errors))
+      ;; List every misspelled word in the buffer
+      (?l (cond
+           ;; jinx: jump list of misspellings
+           ((and jinx-p (bound-and-true-p jinx-mode))
+            (call-interactively #'jinx-occur))
+           (jinx-p
+            (message "Spelling is off; press s to enable it first."))
+           ;; Legacy: collected list against the local dictionary
+           (t (call-interactively 'my/collect-flyspell-errors))))
       ;; Quit
       (?q (message "Quit menu."))
       (?\C-g (message "Quit menu."))
@@ -2417,21 +2448,23 @@ Solution is the following configuration:
       (_ (message "Invalid key: %c" key)))))
 
 (global-set-key (kbd "C-c s") #'spelling-menu)
-(global-set-key (kbd "M-4") #'ispell-word)
+;; Correct the misspelled word before point.  The completion menu
+;; offers numbered suggestions, plus entries to save the word for the
+;; session, in the personal dictionary, or as a file-/directory-local
+;; word (M-x jinx-remove-word undoes a save).
+(global-set-key (kbd "M-1") #'jinx-correct)
+;; Replaces the old C-. auto-correct cycling; M-n / M-p jump
+;; between misspellings from inside the correction prompt.
+(global-set-key (kbd "C-.") #'jinx-correct)
+;; Spell-check everywhere without going through the menu:
+;; (add-hook 'emacs-startup-hook #'global-jinx-mode)
 #+end_src
 
-Note that at the moment, I don't really care about spell-checking efficiency (which Jinx was very good at). I am quite happy to wait a few seconds for the =flyspell-buffer= to run, and in a narrowed region, it won't take that long anyway.
-
-Also, as a bonus, I recently discovered the shortcut key `C-.`, which cycles through autocorrect suggestions for a word. This makes life much simpler.
-
-#+begin_quote
-(flyspell-auto-correct-word)
-
-Correct the current word.
-This command proposes various successive corrections for the
-current word.  If invoked repeatedly on the same position, it
-cycles through the possible corrections of the current word.
-#+end_quote
+Notes:
+- Words saved from jinx's correction menu go to Enchant's own personal dictionary (=~/.config/enchant/en_GB.dic= for the hunspell backend); words added with =a= in the legacy =*Flyspell Errors*= buffer go to hunspell's personal dictionary instead.
+- In the legacy summary buffer: click or press =RET= on a word to jump to it, =a= to add it to the personal dictionary, =g= to refresh the list, =q= to quit.
+- =M-x jinx-remove-word= undoes an accidental jinx save.
+- On Windows the Enchant DLL is not available, so the menu automatically uses the flyspell fallback there.
 
 ** DONE kurecolor
 CLOSED: [2024-12-20 Fri 08:54]
@@ -3361,8 +3394,6 @@ Picks up extra capf properties via `completion-extra-properties'."
 (setq completion-in-region-function #'my/popup-completion-in-region)
 ;; C-c TAB / C-c <tab> left unbound so Org's org-table-toggle-column-width works
 (define-key my-overrides-mode-map (kbd "C-M-i") #'my/popup-complete)
-(with-eval-after-load 'flyspell
-  (define-key flyspell-mode-map (kbd "C-M-i") nil))
 #+end_src
 
 More bonus points here for in buffer completion in shells, this includes eshell and shell
@@ -4316,7 +4347,7 @@ Taken directly from [[https://thanosapollo.org/posts/use-emacs-everywhere/][Emac
     (with-current-buffer buf
       (erase-buffer)
       (org-mode)
-      (flyspell-mode)
+      (jinx-mode)
       (thanos/type-mode)
       (setq-local header-line-format
                   (format " %s to insert text or %s to cancel."
