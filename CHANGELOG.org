@@ -15,6 +15,17 @@ This document contains the release notes for Emacs-enhanced
 Bind C-, to jinx-next
 
 - =C-,= now steps to the next misspelled word (=jinx-next=); a prefix argument skips N words, and =jinx-previous= is the reverse.  Inside the correction prompt =M-n= / =M-p= keep working as before.
+- Org binds =C-,= to =org-cycle-agenda= in =org-mode-map=, shadowing the global binding; =C-,= is now taken back in =org-mode-map= so it steps through misspellings in Org buffers too (agenda file cycling remains on =C-'=).
+- =jinx-next= is explicitly autoloaded (jinx only autogenerates cookies for =jinx-correct=/=jinx-languages=), so =C-,= works in a cold session before jinx has been loaded by the spelling menu or =C-.=.
+
+** <2026-12-22>
+
+Restore the collated misspelling buffer as a menu entry
+
+- Added a =[c] Collated= entry to =spelling-menu= (on =C-c s=); =[l] Summary= remains =jinx-occur=.
+- =my/collect-jinx-errors= rebuilds the old =*Flyspell Errors*= clickable word list from jinx overlays; the order matches =C-,= stepping, and a clean buffer shows =(0 found)=.
+- =my/jinx-add-word-to-dict= saves the word through =jinx--save-personal= -- the same personal-dictionary save as the correction menu's =@word= option -- then calls =jinx--recheck-overlays=.
+- The flyspell fallback keeps the original functions; in fallback mode both =[c]= and =[l]= open the legacy =*Flyspell Errors*= list.
 
 ** <2026-12-21>
 

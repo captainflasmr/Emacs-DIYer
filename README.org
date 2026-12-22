@@ -2399,6 +2399,101 @@ The legacy flyspell workflow is kept as an automatic fallback.  =my/jinx-availab
           (local-set-key (kbd "a") 'my/flyspell-add-word-to-dict)
           (local-set-key (kbd "q") 'quit-window))))))
 
+;; Collated list of misspellings, jinx edition: the restored
+;; *Flyspell Errors* workflow (clickable words, a = add to dictionary,
+;; g = refresh, q = quit), driven by jinx overlays.
+(declare-function jinx--force-overlays "jinx")
+(declare-function jinx--save-personal "jinx")
+(declare-function jinx--recheck-overlays "jinx")
+(declare-function jinx--load-module "jinx")
+
+(defun my/jinx-add-word-to-dict ()
+  "Add the word at point to jinx's personal dictionary and refresh the errors list."
+  (interactive)
+  (when-let ((button (button-at (point))))
+    (let* ((word (button-label button))
+           (target-buffer (button-get button 'buffer))
+           (target-pos (button-get button 'position)))
+
+      ;; Switch to the source buffer, go to the word, and add it to
+      ;; the Enchant personal dictionary -- the same save the
+      ;; correction menu's @word candidate performs.
+      (with-current-buffer target-buffer
+        (save-excursion
+          (goto-char target-pos)
+          (jinx--save-personal 'add ?@ word)
+          (jinx--recheck-overlays)
+          (message "Added '%s' to the dictionary." word)))
+
+      (with-current-buffer target-buffer
+        (pop-to-buffer target-buffer)
+        (my/collect-jinx-errors)))))
+
+(defun my/collect-jinx-errors ()
+  "Collect all jinx misspellings in the current buffer and display them in a separate buffer with clickable links."
+  (interactive)
+  ;; Store the buffer name and buffer itself for later reference
+  (let* ((source-buffer (current-buffer))
+         (source-buffer-name (buffer-name))
+         ;; Force a full-buffer check, like `flyspell-buffer' did.  A
+         ;; clean buffer user-errors into an empty list.  Keep jinx's
+         ;; returned order: it starts after point, the same order C-,
+         ;; steps through with `jinx-next'.
+         (overlays (condition-case nil
+                       (jinx--force-overlays (point-min) (point-max))
+                     (user-error nil)))
+         (error-list nil))
+
+    ;; Collect all misspelled words and their positions
+    (dolist (overlay overlays)
+      (push (list (buffer-substring-no-properties
+                   (overlay-start overlay) (overlay-end overlay))
+                  (overlay-start overlay)
+                  (overlay-end overlay)
+                  (line-number-at-pos (overlay-start overlay)))
+            error-list))
+    (setq error-list (nreverse error-list))
+
+    ;; Create and populate the errors buffer
+    (let ((errors-buffer (get-buffer-create "*Jinx Errors*")))
+      (with-current-buffer errors-buffer
+        (let ((inhibit-read-only t))
+          (pop-to-buffer errors-buffer)
+          (visual-line-mode 1)
+          (erase-buffer)
+          (insert (format "Jinx Errors in %s (%d found)\n\n"
+                          source-buffer-name
+                          (length error-list)))
+
+          ;; Add all the errors with buttons
+          (dolist (error-info error-list)
+            (let ((word (nth 0 error-info))
+                  (start (nth 1 error-info)))
+
+              ;; Store position as a text property for the button
+              (insert-button word
+                             'follow-link t
+                             'help-echo "Click to jump to this misspelled word"
+                             'buffer source-buffer
+                             'position start
+                             'action (lambda (button)
+                                       (switch-to-buffer (button-get button 'buffer))
+                                       (goto-char (button-get button 'position))
+                                       (recenter)))
+              (insert " ")))
+
+          (special-mode)
+
+          ;; keybindings
+          (local-set-key (kbd "g")
+                         (lambda ()
+                           (interactive)
+                           (let ((button (button-at (point))))
+                             (with-current-buffer (button-get button 'buffer)
+                               (my/collect-jinx-errors)))))
+          (local-set-key (kbd "a") 'my/jinx-add-word-to-dict)
+          (local-set-key (kbd "q") 'quit-window))))))
+
 (defvar my/jinx-status 'unknown
   "Cached jinx availability: t, nil, or `unknown' before the first check.")
 
@@ -2423,7 +2518,8 @@ workflow with the local hunspell dictionary."
                (propertize
                 (format "------- Spelling [q] Quit: (%s) -------
 [s] Spelling
-[l] Summary"
+[l] Summary
+[c] Collated"
                         (if jinx-p "jinx" "flyspell"))
                 'face 'minibuffer-prompt))))
     (pcase key
@@ -2432,14 +2528,19 @@ workflow with the local hunspell dictionary."
               (call-interactively #'jinx-mode)
             (flyspell-buffer)
             (call-interactively 'flyspell-mode)))
-      ;; List every misspelled word in the buffer
+      ;; Line-oriented summary of every misspelling
       (?l (cond
-           ;; jinx: jump list of misspellings
            ((and jinx-p (bound-and-true-p jinx-mode))
             (call-interactively #'jinx-occur))
            (jinx-p
             (message "Spelling is off; press s to enable it first."))
-           ;; Legacy: collected list against the local dictionary
+           (t (call-interactively 'my/collect-flyspell-errors))))
+      ;; Collated buffer of misspelled words
+      (?c (cond
+           ((and jinx-p (bound-and-true-p jinx-mode))
+            (call-interactively 'my/collect-jinx-errors))
+           (jinx-p
+            (message "Spelling is off; press s to enable it first."))
            (t (call-interactively 'my/collect-flyspell-errors))))
       ;; Quit
       (?q (message "Quit menu."))
@@ -2456,17 +2557,26 @@ workflow with the local hunspell dictionary."
 ;; Replaces the old C-. auto-correct cycling; M-n / M-p jump
 ;; between misspellings from inside the correction prompt.
 (global-set-key (kbd "C-.") #'jinx-correct)
+;; jinx only autoloads jinx-correct/jinx-languages; declare jinx-next
+;; so the C-, binding works from a cold start, before jinx is loaded.
+(declare-function jinx-next "jinx" (&optional n))
+(autoload #'jinx-next "jinx" "Go to next misspelled word." t)
 ;; Step through misspellings with C-,; a prefix argument skips N
 ;; words and jinx-previous is the reverse (inside the correction
 ;; prompt M-n / M-p do the same).
 (global-set-key (kbd "C-,") #'jinx-next)
+;; Org binds C-, to org-cycle-agenda, shadowing the global binding
+;; in Org buffers; take C-, back for stepping through misspellings.
+;; Agenda file cycling remains available on C-'.
+(with-eval-after-load 'org
+  (define-key org-mode-map (kbd "C-,") #'jinx-next))
 ;; Spell-check everywhere without going through the menu:
 ;; (add-hook 'emacs-startup-hook #'global-jinx-mode)
 #+end_src
 
 Notes:
 - Words saved from jinx's correction menu go to Enchant's own personal dictionary (=~/.config/enchant/en_GB.dic= for the hunspell backend); words added with =a= in the legacy =*Flyspell Errors*= buffer go to hunspell's personal dictionary instead.
-- In the legacy summary buffer: click or press =RET= on a word to jump to it, =a= to add it to the personal dictionary, =g= to refresh the list, =q= to quit.
+- The old =my/collect-flyspell-errors= word list is back behind =[c]=: with jinx it is rebuilt by =my/collect-jinx-errors= as a =*Jinx Errors*= buffer (click or press =RET= on a word to jump to it, =a= to add it to the Enchant personal dictionary -- the same save as the correction menu's =@word= option, =g= to refresh, =q= to quit); in the flyspell fallback =[c]= and =[l]= both open the legacy =*Flyspell Errors*= list.  =[l]= with jinx stays the line-oriented =jinx-occur= summary.
 - =M-x jinx-remove-word= undoes an accidental jinx save.
 - On Windows the Enchant DLL is not available, so the menu automatically uses the flyspell fallback there.
 
