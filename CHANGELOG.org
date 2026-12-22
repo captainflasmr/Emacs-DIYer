@@ -10,6 +10,12 @@ This document contains the release notes for Emacs-enhanced
 
 * Versions
 
+** <2026-12-22>
+
+Bind C-, to jinx-next
+
+- =C-,= now steps to the next misspelled word (=jinx-next=); a prefix argument skips N words, and =jinx-previous= is the reverse.  Inside the correction prompt =M-n= / =M-p= keep working as before.
+
 ** <2026-12-21>
 
 Bring back jinx for spell checking

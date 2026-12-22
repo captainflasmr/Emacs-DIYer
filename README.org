@@ -2456,6 +2456,10 @@ workflow with the local hunspell dictionary."
 ;; Replaces the old C-. auto-correct cycling; M-n / M-p jump
 ;; between misspellings from inside the correction prompt.
 (global-set-key (kbd "C-.") #'jinx-correct)
+;; Step through misspellings with C-,; a prefix argument skips N
+;; words and jinx-previous is the reverse (inside the correction
+;; prompt M-n / M-p do the same).
+(global-set-key (kbd "C-,") #'jinx-next)
 ;; Spell-check everywhere without going through the menu:
 ;; (add-hook 'emacs-startup-hook #'global-jinx-mode)
 #+end_src
