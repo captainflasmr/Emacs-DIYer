@@ -23,6 +23,17 @@ Used in concert with https://github.com/captainflasmr/Emacs-vanilla
 
 * Whats New
 
+** <2026-12-22>
+
+=yank= is now advised so that a universal argument pastes a Markdown to
+Org conversion: =C-u C-y= inserts the kill/clipboard text converted by
+=my/convert-markdown-clipboard-to-org= instead of a verbatim yank.  Plain
+and numeric yanks, and =M-y= afterwards, are unaffected.
+
+Also fixed a =my/md-to-org-convert-buffer= bug where converted =*= headings
+were rewritten as list items by the list pass; the list conversion now
+runs before the heading conversion.
+
 ** <2026-12-16>
 
 Removed the =Keys= help block from the =*mpv*= panel now that =?= opens the
@@ -3016,6 +3027,14 @@ Replacing the external tool Pandoc for converting Markdown (md) to Org format is
 
 Potentially solved with the following, probably requires more testing:
 
+A yank subtlety: =my/yank-md-to-org= advises =yank= (=:around=) so that a
+universal argument pastes the conversion.  =C-u C-y= grabs the kill/clipboard
+text, converts it from Markdown to Org with
+=my/convert-markdown-clipboard-to-org= and inserts it, keeping the same mark
+and undo bookkeeping as a plain yank so =M-y= still rotates the kill ring
+afterwards.  Numeric arguments (e.g. =C-2 C-y=) and plain =C-y= pass straight
+through to the original =yank=.
+
 #+begin_src elisp
 
 (defun my/md-to-org-convert-buffer ()
@@ -3046,15 +3065,16 @@ Potentially solved with the following, probably requires more testing:
 
         ;; Now do all the conversions safely
 
-        ;; Headers: # -> * (must come before list conversion)
-        (goto-char (point-min))
-        (while (re-search-forward "^\\(#+\\) " nil t)
-          (replace-match (concat (make-string (length (match-string 1)) ?*) " ")))
-
-        ;; Lists: -, *, + -> -
+        ;; Lists: -, *, + -> - (before headers so the * headings made
+        ;; below are not rewritten back into list items)
         (goto-char (point-min))
         (while (re-search-forward "^\\([ \t]*\\)[*+-] " nil t)
           (replace-match "\\1- "))
+
+        ;; Headers: # -> *
+        (goto-char (point-min))
+        (while (re-search-forward "^\\(#+\\) " nil t)
+          (replace-match (concat (make-string (length (match-string 1)) ?*) " ")))
 
         ;; Bold: **text** -> *text*
         (goto-char (point-min))
@@ -3128,6 +3148,28 @@ Potentially solved with the following, probably requires more testing:
       (let ((org-content (buffer-string)))
         (with-current-buffer original-buffer
           (insert org-content))))))
+
+(defun my/yank-md-to-org (orig-fun &optional arg)
+  "Yank Markdown converted to Org when given a universal argument.
+With a plain \\[universal-argument] prefix (e.g. \\[universal-argument] \\[yank]),
+`my/convert-markdown-clipboard-to-org' converts the kill/clipboard text
+from Markdown to Org before it is inserted at point.  Plain yanks and
+numeric arguments pass straight through to the original `yank', and
+`yank-pop' is unaffected."
+  (interactive "*P")
+  (if (consp arg)
+      (let ((yank-undo-function nil))
+        ;; Mirror `yank''s mark and undo bookkeeping so `M-y' rotates
+        ;; the kill ring over the converted text as after a plain yank.
+        (setq yank-window-start (window-start))
+        (setq this-command t)
+        (push-mark)
+        (my/convert-markdown-clipboard-to-org)
+        (if (eq this-command t)
+            (setq this-command 'yank)))
+    (funcall orig-fun arg)))
+
+(advice-add 'yank :around #'my/yank-md-to-org)
 
 (defun my/org-promote-all-headings (&optional arg)
   "Promote all headings in the current Org buffer along with their subheadings."

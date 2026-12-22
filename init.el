@@ -2357,15 +2357,16 @@ If a popup is visible, hide it.  Otherwise re-show the last popup
 
         ;; Now do all the conversions safely
 
-        ;; Headers: # -> * (must come before list conversion)
-        (goto-char (point-min))
-        (while (re-search-forward "^\\(#+\\) " nil t)
-          (replace-match (concat (make-string (length (match-string 1)) ?*) " ")))
-
-        ;; Lists: -, *, + -> -
+        ;; Lists: -, *, + -> - (before headers so the * headings made
+        ;; below are not rewritten back into list items)
         (goto-char (point-min))
         (while (re-search-forward "^\\([ \t]*\\)[*+-] " nil t)
           (replace-match "\\1- "))
+
+        ;; Headers: # -> *
+        (goto-char (point-min))
+        (while (re-search-forward "^\\(#+\\) " nil t)
+          (replace-match (concat (make-string (length (match-string 1)) ?*) " ")))
 
         ;; Bold: **text** -> *text*
         (goto-char (point-min))
@@ -2439,6 +2440,28 @@ If a popup is visible, hide it.  Otherwise re-show the last popup
       (let ((org-content (buffer-string)))
         (with-current-buffer original-buffer
           (insert org-content))))))
+
+(defun my/yank-md-to-org (orig-fun &optional arg)
+  "Yank Markdown converted to Org when given a universal argument.
+With a plain \\[universal-argument] prefix (e.g. \\[universal-argument] \\[yank]),
+`my/convert-markdown-clipboard-to-org' converts the kill/clipboard text
+from Markdown to Org before it is inserted at point.  Plain yanks and
+numeric arguments pass straight through to the original `yank', and
+`yank-pop' is unaffected."
+  (interactive "*P")
+  (if (consp arg)
+      (let ((yank-undo-function nil))
+        ;; Mirror `yank''s mark and undo bookkeeping so `M-y' rotates
+        ;; the kill ring over the converted text as after a plain yank.
+        (setq yank-window-start (window-start))
+        (setq this-command t)
+        (push-mark)
+        (my/convert-markdown-clipboard-to-org)
+        (if (eq this-command t)
+            (setq this-command 'yank)))
+    (funcall orig-fun arg)))
+
+(advice-add 'yank :around #'my/yank-md-to-org)
 
 (defun my/org-promote-all-headings (&optional arg)
   "Promote all headings in the current Org buffer along with their subheadings."

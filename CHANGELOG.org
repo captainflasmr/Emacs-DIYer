@@ -12,6 +12,15 @@ This document contains the release notes for Emacs-enhanced
 
 ** <2026-12-22>
 
+Markdown to Org paste on a universal yank
+
+- =yank= is advised (=:around=, =my/yank-md-to-org=) so that a plain universal argument pastes a conversion: =C-u C-y= grabs the kill/clipboard text, converts it from Markdown to Org with =my/convert-markdown-clipboard-to-org= and inserts it at point -- aimed at pasting AI-chat markdown straight into Org notes.
+- The converted paste keeps =yank='s mark and undo bookkeeping (=push-mark=, =yank-window-start=, =this-command=, =yank-undo-function=), so =M-y= immediately afterwards still rotates the kill ring over the pasted text.
+- Plain =C-y= and numeric arguments (e.g. =C-2 C-y=) pass straight through to the original =yank=; =yank-pop= is untouched.
+- Fixed a pre-existing =my/md-to-org-convert-buffer= bug: the heading pass ran before the list pass, so converted =*= headings were rewritten back into list items (=# Title= became =- Title=); list conversion now runs before headings.
+
+** <2026-12-22>
+
 Bind C-, to jinx-next
 
 - =C-,= now steps to the next misspelled word (=jinx-next=); a prefix argument skips N words, and =jinx-previous= is the reverse.  Inside the correction prompt =M-n= / =M-p= keep working as before.
